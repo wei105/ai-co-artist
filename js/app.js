@@ -911,6 +911,16 @@
           baseUrl: dom.openaiBaseUrlInput.value.trim(),
           onProgress: (msg) => {
             dom.apiTestFeedback.textContent = msg;
+          },
+          onModelsDiscovered: (models, resolvedModel) => {
+            if (isGemini && Array.isArray(models) && dom.geminiModelPresets) {
+              dom.geminiModelPresets.innerHTML = models
+                .map((m) => `<option value="${escapeHtml(m)}"></option>`)
+                .join("");
+            }
+            if (isGemini && resolvedModel && !dom.geminiModelInput.value.trim()) {
+              dom.geminiModelInput.value = resolvedModel;
+            }
           }
         });
 

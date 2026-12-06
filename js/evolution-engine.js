@@ -536,9 +536,10 @@
           });
         }
 
-        // Slight stagger (110ms) to avoid simultaneous API burst throttling
+        // Gentle stagger (900ms) for Gemini Free Tier RPM friendliness; 180ms for OpenAI
+        const staggerMs = this.config.provider === "gemini" ? 900 : 180;
         if (orderIdx > 0) {
-          await this._sleep(orderIdx * 110);
+          await this._sleep(orderIdx * staggerMs);
         }
 
         const outcome = await this._generateWithSandboxRetry({
@@ -983,11 +984,15 @@
           model = discovery.bestModel;
         }
 
-        if (onProgress) {
-          onProgress(`步驟 2/2：已偵測到 ${discovery.models.length} 個可用模型，正在實測「${model}」生成回應...`);
+        if (override && typeof override.onModelsDiscovered === "function") {
+          override.onModelsDiscovered(discovery.models.slice(0, 15), model);
         }
 
-        // Send minimal ping with 18s timeout to confirm generateContent works with HTTP 200
+        if (onProgress) {
+          onProgress(`步驟 2/2：金鑰有效（偵測到 ${discovery.models.length} 個模型），正在實測「${model}」生成回應（免費層約需 3~20 秒）...`);
+        }
+
+        // Send minimal ping with 35s timeout (accommodates Free Tier queue & thinking models)
         const pingUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
         const pingResp = await this._fetchWithTimeout(
           pingUrl,
@@ -998,11 +1003,11 @@
               "x-goog-api-key": key
             },
             body: JSON.stringify({
-              contents: [{ role: "user", parts: [{ text: "Say OK." }] }],
+              contents: [{ role: "user", parts: [{ text: "OK" }] }],
               generationConfig: { maxOutputTokens: 64 }
             })
           },
-          18000
+          35000
         );
 
         if (!pingResp.ok) {
@@ -1118,7 +1123,7 @@
               }
             })
           },
-          45000
+          60000
         );
       } catch (netErr) {
         throw new Error(`Gemini 網路連線失敗 (${endpointTag}): ${netErr && netErr.message ? netErr.message : String(netErr)}`);
