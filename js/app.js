@@ -108,11 +108,14 @@
     apiModalCloseBtn: document.getElementById("api-modal-close-btn"),
     apiModalCancelBtn: document.getElementById("api-modal-cancel-btn"),
     apiModalSaveBtn: document.getElementById("api-modal-save-btn"),
+    apiTestBtn: document.getElementById("api-test-btn"),
+    apiTestFeedback: document.getElementById("api-test-feedback"),
     provGeminiBtn: document.getElementById("prov-gemini-btn"),
     provOpenaiBtn: document.getElementById("prov-openai-btn"),
     geminiPane: document.getElementById("gemini-settings-pane"),
     openaiPane: document.getElementById("openai-settings-pane"),
     geminiModelInput: document.getElementById("gemini-model-input"),
+    geminiModelPresets: document.getElementById("gemini-model-presets"),
     geminiKeyInput: document.getElementById("gemini-key-input"),
     geminiSavedStatus: document.getElementById("gemini-saved-status"),
     clearGeminiKeyBtn: document.getElementById("clear-gemini-key-btn"),
@@ -577,6 +580,10 @@
     // Never populate raw API keys into input.value — keep strictly empty/masked for projector safety
     dom.geminiKeyInput.value = "";
     dom.openaiKeyInput.value = "";
+    if (dom.apiTestFeedback) {
+      dom.apiTestFeedback.hidden = true;
+      dom.apiTestFeedback.textContent = "";
+    }
 
     refreshModalKeyBadges();
     syncModalProviderTabs();
@@ -613,7 +620,7 @@
   function saveApiSettingsFromModal() {
     const updates = {
       provider: state.modalSelectedProvider,
-      geminiModel: dom.geminiModelInput.value.trim() || "gemini-2.5-flash",
+      geminiModel: dom.geminiModelInput.value.trim() || "gemini-flash-latest",
       openaiModel: dom.openaiModelInput.value.trim() || "gpt-4o-mini",
       openaiBaseUrl: dom.openaiBaseUrlInput.value.trim() || "https://api.openai.com/v1"
     };
@@ -889,6 +896,46 @@
     dom.apiModalCloseBtn.addEventListener("click", closeApiSettingsModal);
     dom.apiModalCancelBtn.addEventListener("click", closeApiSettingsModal);
     dom.apiModalSaveBtn.addEventListener("click", saveApiSettingsFromModal);
+    dom.apiTestBtn.addEventListener("click", async () => {
+      dom.apiTestBtn.disabled = true;
+      dom.apiTestFeedback.hidden = false;
+      dom.apiTestFeedback.className = "api-test-feedback";
+      dom.apiTestFeedback.textContent = "正在測試 API 連線並查詢可用模型...";
+
+      try {
+        const isGemini = state.modalSelectedProvider === "gemini";
+        const res = await evolutionEngine.testApiConnection({
+          provider: state.modalSelectedProvider,
+          apiKey: isGemini ? dom.geminiKeyInput.value.trim() : dom.openaiKeyInput.value.trim(),
+          model: isGemini ? dom.geminiModelInput.value.trim() : dom.openaiModelInput.value.trim(),
+          baseUrl: dom.openaiBaseUrlInput.value.trim()
+        });
+
+        if (isGemini && res.resolvedModel) {
+          dom.geminiModelInput.value = res.resolvedModel;
+          if (Array.isArray(res.availableModels) && dom.geminiModelPresets) {
+            dom.geminiModelPresets.innerHTML = res.availableModels
+              .map((m) => `<option value="${escapeHtml(m)}"></option>`)
+              .join("");
+          }
+        }
+
+        dom.apiTestFeedback.className = "api-test-feedback is-ok";
+        const switchMsg = res.autoSwitchedFrom
+          ? `（原模型 ${res.autoSwitchedFrom} 不適用，已自動改選 ${res.resolvedModel}）`
+          : "";
+        const listPreview =
+          Array.isArray(res.availableModels) && res.availableModels.length > 0
+            ? ` · 偵測到可用模型：${res.availableModels.slice(0, 4).join(", ")}`
+            : "";
+        dom.apiTestFeedback.textContent = `✓ HTTP 200 連線成功！目前驗證模型：${res.resolvedModel}${switchMsg}${listPreview}`;
+      } catch (err) {
+        dom.apiTestFeedback.className = "api-test-feedback is-err";
+        dom.apiTestFeedback.textContent = `✕ ${err && err.message ? err.message : String(err)}`;
+      } finally {
+        dom.apiTestBtn.disabled = false;
+      }
+    });
     dom.apiModal.addEventListener("click", (e) => {
       if (e.target === dom.apiModal) closeApiSettingsModal();
     });

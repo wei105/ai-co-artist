@@ -317,15 +317,43 @@
         return { ok: false, error: "Empty GLSL fragment shader source." };
       }
 
-      // Check required paper uniform declarations
+      // Check forbidden Shadertoy / WebGL 2.0 constructs first for clear retry feedback
+      if (/#\s*version\s+300\b/.test(fragmentSource)) {
+        return {
+          ok: false,
+          error: "Unsupported '#version 300 es' (GLSL ES 3.00). Must be raw WebGL 1.0 (GLSL ES 1.00) using 'precision mediump float;', 'void main()', and 'gl_FragColor'."
+        };
+      }
+
+      if (!/void\s+main\s*\(/.test(fragmentSource)) {
+        if (/mainImage\s*\(/.test(fragmentSource)) {
+          return {
+            ok: false,
+            error: "Invalid Shadertoy 'mainImage(out vec4, in vec2)' format. Must use raw WebGL 1.0 'void main()' with 'gl_FragCoord.xy' and 'gl_FragColor'."
+          };
+        }
+        return {
+          ok: false,
+          error: "Missing entry point 'void main()'. Raw WebGL 1.0 fragment shader requires 'void main()' assigning 'gl_FragColor'."
+        };
+      }
+
+      if (!/\bgl_FragColor\b/.test(fragmentSource)) {
+        return {
+          ok: false,
+          error: "Missing 'gl_FragColor' assignment in 'void main()'. Do not use 'fragColor' or 'out vec4'; write to 'gl_FragColor = vec4(col, 1.0);'."
+        };
+      }
+
+      // Check required paper uniform declarations (allowing optional precision qualifiers)
       const missingUniforms = [];
-      if (!/uniform\s+float\s+iTime\s*;/.test(fragmentSource)) {
+      if (!/uniform\s+(?:(?:lowp|mediump|highp)\s+)?float\s+iTime\s*;/.test(fragmentSource)) {
         missingUniforms.push("uniform float iTime;");
       }
-      if (!/uniform\s+vec2\s+iResolution\s*;/.test(fragmentSource)) {
+      if (!/uniform\s+(?:(?:lowp|mediump|highp)\s+)?vec2\s+iResolution\s*;/.test(fragmentSource)) {
         missingUniforms.push("uniform vec2 iResolution;");
       }
-      if (!/uniform\s+float\s+u_audio\s*;/.test(fragmentSource)) {
+      if (!/uniform\s+(?:(?:lowp|mediump|highp)\s+)?float\s+u_audio\s*;/.test(fragmentSource)) {
         missingUniforms.push("uniform float u_audio;");
       }
       if (missingUniforms.length > 0) {

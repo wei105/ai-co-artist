@@ -16,6 +16,15 @@
   window.AICoArtist = window.AICoArtist || {};
 
   const STORAGE_KEY = "ai_co_artist_llm_config_v1";
+  const DEFAULT_GEMINI_MODEL = "gemini-flash-latest";
+  const LEGACY_GEMINI_MODELS = new Set([
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-exp",
+    "gemini-1.5-flash",
+    "gemini-1.5-pro",
+    "gemini-pro"
+  ]);
   const MAX_SANDBOX_RETRIES = 5;
   const OFFLINE_EVOLUTION_DELAY_MS = 1500;
 
@@ -38,21 +47,40 @@
   const SYSTEM_PROMPT = [
     "You are a world-recognized digital artist and GLSL expert specializing in interactive generative shader evolution and real-time audio-reactive visual art.",
     "",
-    "STRICT TECHNICAL REQUIREMENTS (WebGL 1.0 / GLSL ES 1.00):",
-    "1. Begin the shader with `precision highp float;`.",
-    "2. Declare and actively use ALL THREE fixed uniforms:",
+    "STRICT TARGET ENVIRONMENT — Raw WebGL 1.0 Fragment Shader (GLSL ES 1.00):",
+    "1. OUTPUT FORMAT: Output ONLY raw GLSL source code. Do NOT wrap in Markdown fences (no ```glsl or ```) and do NOT write any introductory or concluding prose.",
+    "2. FIRST LINE METADATA COMMENT: Put a title comment on line 1 in this exact format:",
+    "   // NAME: <Creative Traditional Chinese Title (4-7 chars)> | <English Subtitle (2-4 words)>",
+    "3. PRECISION QUALIFIER: Immediately declare float precision (mandatory in WebGL 1.0):",
+    "   precision mediump float;",
+    "4. FIXED UNIFORMS ONLY: Declare and actively use ONLY these three uniforms:",
     "   uniform float iTime;",
     "   uniform vec2 iResolution;",
     "   uniform float u_audio;",
-    "3. `u_audio` is normalized in [0.0, 1.0]. Make geometry scale, domain warp, and color brightness/hue visibly react to `u_audio`, while still animating gracefully when `u_audio` is 0.0.",
-    "4. Follow strict GLSL ES 1.00 syntax:",
-    "   - Every float literal MUST include a decimal point (e.g., `1.0`, `0.5`, `2.0`, NEVER `1` or `2` in float expressions).",
+    "   NEVER declare or use Shadertoy uniforms (`iChannel0..3`, `iMouse`, `iDate`, `iFrame`, `iTimeDelta`).",
+    "5. ENTRY POINT & FRAGMENT OUTPUT (NO SHADERTOY FORMAT):",
+    "   - You MUST use `void main()` reading `gl_FragCoord.xy` and writing to `gl_FragColor = vec4(col, 1.0);`.",
+    "   - NEVER use Shadertoy's `void mainImage(out vec4 fragColor, in vec2 fragCoord)`!",
+    "   - NEVER use WebGL 2.0 / GLSL ES 3.00 syntax (`#version 300 es`, `in`, `out vec4`, `texture(...)`).",
+    "6. STRICT GLSL ES 1.00 SYNTAX RULES:",
+    "   - Every float literal MUST contain a decimal point (`1.0`, `0.5`, `2.0`, NEVER bare integers `1` or `2` in float expressions).",
     "   - `for` loops MUST use `int` counters with compile-time constant bounds (e.g., `for (int i = 0; i < 6; i++)`).",
-    "   - Do NOT use GLSL ES 3.00-only features (`tanh`, `round`, `trunc`, integer `%`, `out` fragment variables, `texture`). Use `gl_FragColor = vec4(col, 1.0);`.",
-    "   - Prevent division by zero (`max(d, 0.002)`) and apply smooth tone mapping (`1.0 - exp(-col)`) so the frame is vibrant and NEVER solid black or flat white.",
-    "5. On the very first line, include a title comment in this exact format:",
-    "   `// NAME: <Creative Traditional Chinese Title (4-7 chars)> | <English Subtitle (2-4 words)>`",
-    "6. Output ONLY the raw GLSL fragment shader code (no prose explanations outside code)."
+    "   - Do NOT use GLSL ES 3.00 functions or operators (`tanh`, `cosh`, `sinh`, `round`, `trunc`, integer `%`). Use `mod(x, y)` instead of `%`.",
+    "   - Guard against division by zero (`max(d, 0.002)`) and `pow` domain errors (`pow(max(x, 0.0001), y)`).",
+    "   - Make geometry scale, domain warp, and color brightness visibly react to `u_audio` (0.0..1.0), and apply tone mapping (`1.0 - exp(-col)`) so output is vibrant and NEVER black.",
+    "",
+    "REQUIRED SKELETON:",
+    "// NAME: 星璇幻境 | Astral Vortex",
+    "precision mediump float;",
+    "uniform float iTime;",
+    "uniform vec2 iResolution;",
+    "uniform float u_audio;",
+    "// helper functions...",
+    "void main() {",
+    "  vec2 uv = (gl_FragCoord.xy - 0.5 * iResolution.xy) / min(iResolution.x, iResolution.y);",
+    "  // audio-reactive math...",
+    "  gl_FragColor = vec4(col, 1.0);",
+    "}"
   ].join("\n");
 
   class EvolutionEngine {
@@ -79,6 +107,7 @@
       this.logs = [];
       this.history = [];
       this.sessionStartedAt = new Date();
+      this._discoveryInFlight = null;
       this.onMonitorUpdate = null;
 
       this._pushLog("INFO", "Gen 0 初代族群已就緒，離屏 WebGL 沙盒驗證器啟動完成。");
@@ -122,37 +151,65 @@
     /* =======================================================================
        API Key & Mode Persistence (localStorage, Masked for Screen Safety)
        ======================================================================= */
+    _normalizeGeminiModel(modelName) {
+      const cleaned = String(modelName || "")
+        .trim()
+        .replace(/^models\//i, "")
+        .replace(/:generateContent$/i, "")
+        .trim();
+      return cleaned || DEFAULT_GEMINI_MODEL;
+    }
+
     _loadConfig() {
       const defaults = {
         mode: "offline", // 'offline' | 'live'
         provider: "gemini", // 'gemini' | 'openai'
-        geminiModel: "gemini-2.5-flash",
+        geminiModel: DEFAULT_GEMINI_MODEL,
         openaiModel: "gpt-4o-mini",
         openaiBaseUrl: "https://api.openai.com/v1",
         geminiApiKey: "",
-        openaiApiKey: ""
+        openaiApiKey: "",
+        schemaVersion: 2
       };
 
       try {
         const raw = window.localStorage.getItem(STORAGE_KEY);
         if (!raw) return defaults;
         const parsed = JSON.parse(raw);
-        return {
+
+        let loadedGeminiModel = this._normalizeGeminiModel(parsed.geminiModel || defaults.geminiModel);
+        // Automatically migrate retired legacy default models (such as gemini-2.5-flash returning 404)
+        if ((!parsed.schemaVersion || parsed.schemaVersion < 2) && LEGACY_GEMINI_MODELS.has(loadedGeminiModel)) {
+          loadedGeminiModel = DEFAULT_GEMINI_MODEL;
+        }
+
+        const migrated = {
           mode: parsed.mode === "live" ? "live" : "offline",
           provider: parsed.provider === "openai" ? "openai" : "gemini",
-          geminiModel: (parsed.geminiModel || defaults.geminiModel).trim(),
+          geminiModel: loadedGeminiModel,
           openaiModel: (parsed.openaiModel || defaults.openaiModel).trim(),
           openaiBaseUrl: (parsed.openaiBaseUrl || defaults.openaiBaseUrl).trim(),
           geminiApiKey: typeof parsed.geminiApiKey === "string" ? parsed.geminiApiKey.trim() : "",
-          openaiApiKey: typeof parsed.openaiApiKey === "string" ? parsed.openaiApiKey.trim() : ""
+          openaiApiKey: typeof parsed.openaiApiKey === "string" ? parsed.openaiApiKey.trim() : "",
+          schemaVersion: 2
         };
+
+        try {
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(migrated));
+        } catch (_) {}
+
+        return migrated;
       } catch (_) {
         return defaults;
       }
     }
 
     saveConfig(partial) {
-      this.config = { ...this.config, ...partial };
+      const next = { ...this.config, ...partial, schemaVersion: 2 };
+      if (next.geminiModel) {
+        next.geminiModel = this._normalizeGeminiModel(next.geminiModel);
+      }
+      this.config = next;
       try {
         window.localStorage.setItem(STORAGE_KEY, JSON.stringify(this.config));
       } catch (err) {
@@ -571,6 +628,7 @@
       const repairAttempts = [];
       let lastCode = "";
       let lastError = "";
+      let lastFailureWasGlsl = false;
 
       // Attempt 0 (Initial Generation) + Retries 1..5 (Up to 5 Automatic Repairs)
       for (let attempt = 0; attempt <= MAX_SANDBOX_RETRIES; attempt++) {
@@ -582,26 +640,31 @@
           if (onSlotState) {
             onSlotState(slotIdx, {
               evolving: true,
-              label: `沙盒自動修復重試 (${attempt}/${MAX_SANDBOX_RETRIES})`,
-              sublabel: this._truncateError(lastError, 46)
+              label: lastFailureWasGlsl
+                ? `沙盒自動修復重試 (${attempt}/${MAX_SANDBOX_RETRIES})`
+                : `API 連線重試 (${attempt}/${MAX_SANDBOX_RETRIES})`,
+              sublabel: this._truncateError(lastError, 64)
             });
           }
 
-          const repairPrompt = this._buildCompilerRepairPrompt(lastError);
-          repairAttempts.push({
-            retry: attempt,
-            compilerError: lastError,
-            repairPrompt
-          });
+          // Only append GLSL compiler repair turns if the previous attempt actually returned GLSL that failed compilation
+          if (lastFailureWasGlsl) {
+            const repairPrompt = this._buildCompilerRepairPrompt(lastError);
+            repairAttempts.push({
+              retry: attempt,
+              compilerError: lastError,
+              repairPrompt
+            });
 
-          messages.push({
-            role: "assistant",
-            content: lastCode || "// Empty or invalid output"
-          });
-          messages.push({
-            role: "user",
-            content: repairPrompt
-          });
+            messages.push({
+              role: "assistant",
+              content: lastCode || "// Invalid GLSL output"
+            });
+            messages.push({
+              role: "user",
+              content: repairPrompt
+            });
+          }
         }
 
         try {
@@ -649,28 +712,47 @@
             };
           }
 
+          lastFailureWasGlsl = true;
           lastError = check.error || "Unknown WebGL validation error.";
           this._pushLog(
             isRetry ? "RETRY_FAIL" : "FAIL",
-            `[Gen ${nextGen} · ${slotTag}] ${isRetry ? `重試 ${attempt}/${MAX_SANDBOX_RETRIES}` : "初次編譯"}未通過：${this._truncateError(lastError, 120)}`
+            `[Gen ${nextGen} · ${slotTag}] ${isRetry ? `重試 ${attempt}/${MAX_SANDBOX_RETRIES}` : "初次沙盒編譯"}未通過：${this._truncateError(lastError, 260)}`
           );
           this._notifyMonitor();
         } catch (apiErr) {
+          lastFailureWasGlsl = false;
           lastError = apiErr && apiErr.message ? apiErr.message : String(apiErr);
+          const httpCode = apiErr && apiErr.httpStatus ? apiErr.httpStatus : null;
+
           this._pushLog(
             isRetry ? "RETRY_FAIL" : "FAIL",
-            `[Gen ${nextGen} · ${slotTag}] ${isRetry ? `重試 ${attempt}/${MAX_SANDBOX_RETRIES}` : "API 呼叫"}異常：${this._truncateError(lastError, 120)}`
+            `[Gen ${nextGen} · ${slotTag}] ${isRetry ? `API 重試 ${attempt}/${MAX_SANDBOX_RETRIES}` : "API 請求失敗"} — ${this._truncateError(lastError, 340)}`
           );
           this._notifyMonitor();
+
+          // Fatal client/config HTTP errors (400, 401, 403, unresolved 404) won't succeed by repeating the exact same bad key/model
+          if (httpCode === 400 || httpCode === 401 || httpCode === 403 || httpCode === 404) {
+            this._pushLog(
+              "WARN",
+              `[Gen ${nextGen} · ${slotTag}] 偵測到 HTTP ${httpCode} 設定／權限／端點錯誤，停止無效重試並請檢查 API 設定（模型或金鑰）。`
+            );
+            this._notifyMonitor();
+            break;
+          }
+
+          // Transient rate-limit (429) or server overload (5xx): wait backoff before next attempt
+          if (attempt < MAX_SANDBOX_RETRIES) {
+            await this._sleep((attempt + 1) * 1200);
+          }
         }
       }
 
-      // All 5 retries failed -> Engage Verified Safe Evolution Template Fallback (Zero Black Screen)
+      // Retries exhausted or non-retryable HTTP error -> Engage Verified Safe Evolution Template Fallback (Zero Black Screen)
       this.telemetry.fallbackCount++;
       if (genRecord) genRecord.genStats.fallbackCount++;
       this._pushLog(
         "FALLBACK",
-        `[Gen ${nextGen} · ${slotTag}] 連續 ${MAX_SANDBOX_RETRIES} 次重試未通過，已啟用預驗證安全範本「${fallbackCandidate.name}」防止黑屏`
+        `[Gen ${nextGen} · ${slotTag}] 未取得有效編譯結果，已啟用預驗證安全範本「${fallbackCandidate.name}」防止黑屏`
       );
       this._notifyMonitor();
 
@@ -679,7 +761,7 @@
         name: fallbackCandidate.name,
         subtitle: `${fallbackCandidate.subtitle} · Safe Fallback`,
         usedFallback: true,
-        retriesUsed: MAX_SANDBOX_RETRIES,
+        retriesUsed: repairAttempts.length,
         initialUserPrompt,
         repairAttempts
       };
@@ -702,11 +784,9 @@
         `3. Creative Variation Direction for this offspring: ${directive}`,
         "",
         `PARENT SHADER (${parent.slotLabel} ${parent.name} - ${parent.subtitle}):`,
-        "```glsl",
         parent.fragmentSource.trim(),
-        "```",
         "",
-        "Return ONLY the complete mutated WebGL 1.0 (GLSL ES 1.00) fragment shader starting with `// NAME: ...` and `precision highp float;`."
+        "CRITICAL REMINDER: Output ONLY raw WebGL 1.0 (GLSL ES 1.00) code (no ```glsl fences, no prose). Start with `// NAME: ...`, `precision mediump float;`, declare `iTime`, `iResolution`, `u_audio`, and use `void main()` with `gl_FragColor` (NEVER Shadertoy `mainImage`)."
       ].join("\n");
     }
 
@@ -715,10 +795,8 @@
       const parentBlocks = parents
         .map((p, idx) =>
           [
-            `PARENT ${idx + 1} (${p.slotLabel} ${p.name} - ${p.subtitle}):`,
-            "```glsl",
-            p.fragmentSource.trim(),
-            "```"
+            `// --- PARENT ${idx + 1} (${p.slotLabel} ${p.name} - ${p.subtitle}) ---`,
+            p.fragmentSource.trim()
           ].join("\n")
         )
         .join("\n\n");
@@ -735,7 +813,7 @@
         "",
         parentBlocks,
         "",
-        "Return ONLY the complete hybrid WebGL 1.0 (GLSL ES 1.00) fragment shader starting with `// NAME: ...` and `precision highp float;`."
+        "CRITICAL REMINDER: Output ONLY raw WebGL 1.0 (GLSL ES 1.00) code (no ```glsl fences, no prose). Start with `// NAME: ...`, `precision mediump float;`, declare `iTime`, `iResolution`, `u_audio`, and use `void main()` with `gl_FragColor` (NEVER Shadertoy `mainImage`)."
       ].join("\n");
     }
 
@@ -743,79 +821,303 @@
       return [
         "Your GLSL fragment shader failed off-screen WebGL 1.0 (GLSL ES 1.00) sandbox compilation/validation with the following GPU compiler error:",
         "",
-        "```",
         webglErrorLog,
-        "```",
         "",
         "REPAIR INSTRUCTIONS:",
         "- Fix every syntax, type mismatch, undeclared identifier, loop-index, or missing uniform error reported above.",
-        "- Keep `precision highp float;` and all three required uniforms (`uniform float iTime;`, `uniform vec2 iResolution;`, `uniform float u_audio;`).",
-        "- Ensure non-black visible output in `gl_FragColor = vec4(col, 1.0);`.",
+        "- Must be raw WebGL 1.0 (GLSL ES 1.00): include `precision mediump float;`, `uniform float iTime;`, `uniform vec2 iResolution;`, `uniform float u_audio;`, and `void main()` writing to `gl_FragColor = vec4(col, 1.0);` (NEVER use Shadertoy `mainImage` or `#version 300 es`).",
         "- Keep the `// NAME: <Chinese Title> | <English Subtitle>` comment on line 1.",
-        "- Output ONLY the complete corrected GLSL fragment shader code."
+        "- Output ONLY pure GLSL code without Markdown ``` fences or extra explanations."
       ].join("\n");
     }
 
     /* =======================================================================
        Direct Browser LLM Clients (Google Gemini & OpenAI Chat Completions)
        ======================================================================= */
+    async _parseHttpError(resp, providerLabel, endpointTag) {
+      let rawBody = "";
+      let apiCode = "";
+      let detailMsg = resp.statusText || "Request failed";
+
+      try {
+        rawBody = await resp.text();
+        if (rawBody) {
+          const errJson = JSON.parse(rawBody);
+          if (errJson && errJson.error) {
+            if (errJson.error.status) apiCode = String(errJson.error.status);
+            else if (errJson.error.code && typeof errJson.error.code === "string") apiCode = errJson.error.code;
+            if (errJson.error.message) detailMsg = String(errJson.error.message);
+          } else {
+            detailMsg = rawBody.slice(0, 260);
+          }
+        }
+      } catch (_) {
+        if (rawBody) {
+          detailMsg = rawBody.slice(0, 260);
+        }
+      }
+
+      const statusBadge = `HTTP ${resp.status}${apiCode ? ` ${apiCode}` : ""}`;
+      const err = new Error(`${providerLabel} [${statusBadge}] (${endpointTag}): ${detailMsg}`);
+      err.isHttpError = true;
+      err.httpStatus = resp.status;
+      err.apiCode = apiCode;
+      err.detail = detailMsg;
+      return err;
+    }
+
+    /**
+     * Queries Google Gemini `v1beta/models` to list available text generation models for this API key.
+     */
+    async discoverGeminiModels(apiKeyOverride) {
+      const key = (apiKeyOverride || this.config.geminiApiKey || "").trim();
+      if (!key) {
+        throw new Error("尚未提供 Gemini API Key，無法查詢可用模型清單。");
+      }
+
+      const resp = await window.fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100", {
+        method: "GET",
+        headers: {
+          "x-goog-api-key": key
+        }
+      });
+
+      if (!resp.ok) {
+        throw await this._parseHttpError(resp, "Gemini API", "GET v1beta/models");
+      }
+
+      const data = await resp.json();
+      const rawModels = Array.isArray(data && data.models) ? data.models : [];
+
+      const candidates = rawModels
+        .filter((m) => {
+          const methods = m && m.supportedGenerationMethods;
+          if (!Array.isArray(methods) || !methods.includes("generateContent")) return false;
+          const id = String(m.name || "").replace(/^models\//i, "").toLowerCase();
+          if (!id.startsWith("gemini")) return false;
+          // Exclude non-shader/specialized modalities
+          if (/(embedding|imagen|veo|tts|audio|vision|robotics|aqa|computer-use|learnlm)/.test(id)) {
+            return false;
+          }
+          return true;
+        })
+        .map((m) => String(m.name || "").replace(/^models\//i, ""));
+
+      // Score models so fast current Flash models come first
+      const scoreModel = (id) => {
+        const lower = id.toLowerCase();
+        if (lower === "gemini-flash-latest") return 1000;
+        if (lower.includes("gemini-3") && lower.includes("flash") && !lower.includes("lite")) return 950;
+        if (lower.includes("flash") && lower.includes("latest")) return 900;
+        if (lower.includes("gemini-2.5-flash") && !lower.includes("lite")) return 850;
+        if (lower.includes("flash") && !lower.includes("lite") && !lower.includes("8b")) return 800;
+        if (lower === "gemini-pro-latest") return 760;
+        if (lower.includes("pro")) return 700;
+        return 500;
+      };
+
+      candidates.sort((a, b) => scoreModel(b) - scoreModel(a));
+      return {
+        models: candidates,
+        bestModel: candidates[0] || DEFAULT_GEMINI_MODEL
+      };
+    }
+
+    async _discoverBestGeminiModelDedup(apiKey) {
+      if (!this._discoveryInFlight) {
+        this._discoveryInFlight = this.discoverGeminiModels(apiKey).finally(() => {
+          this._discoveryInFlight = null;
+        });
+      }
+      return this._discoveryInFlight;
+    }
+
+    /**
+     * Tests API connectivity & model availability directly from the Settings modal,
+     * logging exact HTTP status and model details into the Monitor Retry Log.
+     */
+    async testApiConnection(override) {
+      const provider = (override && override.provider) || this.config.provider;
+
+      if (provider === "gemini") {
+        const key = ((override && override.apiKey) || this.config.geminiApiKey || "").trim();
+        let model = this._normalizeGeminiModel((override && override.model) || this.config.geminiModel);
+        if (!key) {
+          throw new Error("請先輸入 Gemini API Key 再進行連線測試。");
+        }
+
+        const discovery = await this.discoverGeminiModels(key);
+        let autoSwitchedFrom = null;
+        if (discovery.models.length > 0 && !discovery.models.includes(model)) {
+          autoSwitchedFrom = model;
+          model = discovery.bestModel;
+        }
+
+        // Send minimal ping to confirm generateContent works with HTTP 200
+        const pingUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+        const pingResp = await window.fetch(pingUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": key
+          },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: "Reply OK" }] }],
+            generationConfig: { maxOutputTokens: 16 }
+          })
+        });
+
+        if (!pingResp.ok) {
+          const err = await this._parseHttpError(pingResp, "Gemini API", `models/${model}:generateContent`);
+          this._pushLog("FAIL", `[API 測試失敗] ${err.message}`);
+          this._notifyMonitor();
+          throw err;
+        }
+
+        const note = autoSwitchedFrom
+          ? `（原模型 ${autoSwitchedFrom} 不支援此金鑰，已自動切換為 ${model}）`
+          : "";
+        this._pushLog("PASS", `[API 測試成功] Gemini HTTP 200 連線正常，使用模型：${model}${note}`);
+        this._notifyMonitor();
+
+        return {
+          ok: true,
+          provider: "gemini",
+          resolvedModel: model,
+          autoSwitchedFrom,
+          availableModels: discovery.models.slice(0, 12)
+        };
+      }
+
+      // OpenAI / Compatible test
+      const key = ((override && override.apiKey) || this.config.openaiApiKey || "").trim();
+      const baseUrl = (((override && override.baseUrl) || this.config.openaiBaseUrl || "https://api.openai.com/v1")).replace(/\/+$/, "");
+      const model = ((override && override.model) || this.config.openaiModel || "gpt-4o-mini").trim();
+
+      if (!key) {
+        throw new Error("請先輸入 OpenAI API Key 再進行連線測試。");
+      }
+
+      const resp = await window.fetch(`${baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${key}`
+        },
+        body: JSON.stringify({
+          model,
+          messages: [{ role: "user", content: "Reply OK" }],
+          max_tokens: 8
+        })
+      });
+
+      if (!resp.ok) {
+        const err = await this._parseHttpError(resp, "OpenAI API", `${model} chat/completions`);
+        this._pushLog("FAIL", `[API 測試失敗] ${err.message}`);
+        this._notifyMonitor();
+        throw err;
+      }
+
+      this._pushLog("PASS", `[API 測試成功] OpenAI HTTP 200 連線正常，使用模型：${model}`);
+      this._notifyMonitor();
+      return {
+        ok: true,
+        provider: "openai",
+        resolvedModel: model,
+        availableModels: [model]
+      };
+    }
+
     async _callLLM(messages) {
       if (this.config.provider === "gemini") {
-        return this._callGemini(messages);
+        return this._callGemini(messages, false);
       }
       return this._callOpenAI(messages);
     }
 
-    async _callGemini(messages) {
+    async _callGemini(messages, alreadyRetriedModelDiscovery) {
       const apiKey = this.config.geminiApiKey;
       if (!apiKey) {
-        throw new Error("尚未設定 Gemini API Key，請開啟右上角 API 設定填入或切換至 Demo 離線模式。");
+        throw new Error("尚未設定 Gemini API Key，請開啟右上角齒輪設定填入或切換至 Demo 離線模式。");
       }
 
-      const model = this.config.geminiModel || "gemini-2.5-flash";
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const model = this._normalizeGeminiModel(this.config.geminiModel || DEFAULT_GEMINI_MODEL);
+      const endpointTag = `models/${model}:generateContent`;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
       const contents = messages.map((m) => ({
         role: m.role === "assistant" ? "model" : "user",
         parts: [{ text: m.content }]
       }));
 
-      const resp = await window.fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          systemInstruction: {
-            parts: [{ text: SYSTEM_PROMPT }]
+      let resp;
+      try {
+        resp = await window.fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey
           },
-          contents,
-          generationConfig: {
-            temperature: 0.85,
-            maxOutputTokens: 8192
-          }
-        })
-      });
+          body: JSON.stringify({
+            systemInstruction: {
+              parts: [{ text: SYSTEM_PROMPT }]
+            },
+            contents,
+            generationConfig: {
+              temperature: 0.8,
+              maxOutputTokens: 8192
+            }
+          })
+        });
+      } catch (netErr) {
+        throw new Error(`Gemini 網路連線失敗 (${endpointTag}): ${netErr && netErr.message ? netErr.message : String(netErr)}`);
+      }
 
       if (!resp.ok) {
-        let detail = `HTTP ${resp.status}`;
-        try {
-          const errJson = await resp.json();
-          if (errJson && errJson.error && errJson.error.message) {
-            detail = errJson.error.message;
+        const httpErr = await this._parseHttpError(resp, "Gemini API", endpointTag);
+
+        // Automatic 404 Self-Recovery: query v1beta/models to switch away from retired/unsupported model names
+        if (resp.status === 404 && !alreadyRetriedModelDiscovery) {
+          this._pushLog(
+            "WARN",
+            `[模型自動偵測] ${httpErr.message} ➔ 正在查詢 v1beta/models 自動切換可用模型...`
+          );
+          this._notifyMonitor();
+
+          try {
+            const discovery = await this._discoverBestGeminiModelDedup(apiKey);
+            if (discovery.bestModel && discovery.bestModel !== model) {
+              this.saveConfig({ geminiModel: discovery.bestModel });
+              this._pushLog(
+                "INFO",
+                `[模型自動切換] 已將 Gemini 模型由「${model}」自動更新為可用模型「${discovery.bestModel}」並重試請求 ✓`
+              );
+              this._notifyMonitor();
+              return this._callGemini(messages, true);
+            }
+          } catch (discErr) {
+            this._pushLog(
+              "FAIL",
+              `[模型清單查詢失敗] ${discErr && discErr.message ? discErr.message : String(discErr)}`
+            );
+            this._notifyMonitor();
           }
-        } catch (_) {}
-        throw new Error(`Gemini API Error: ${detail}`);
+        }
+
+        throw httpErr;
       }
 
       const data = await resp.json();
-      const parts =
-        data &&
-        data.candidates &&
-        data.candidates[0] &&
-        data.candidates[0].content &&
-        data.candidates[0].content.parts;
+      if (data && data.promptFeedback && data.promptFeedback.blockReason) {
+        throw new Error(`Gemini API Blocked (${endpointTag}): blockReason=${data.promptFeedback.blockReason}`);
+      }
+
+      const candidate = data && data.candidates && data.candidates[0];
+      const parts = candidate && candidate.content && candidate.content.parts;
 
       if (!Array.isArray(parts) || parts.length === 0) {
-        throw new Error("Gemini API returned empty content parts.");
+        const reason = (candidate && candidate.finishReason) || "UNKNOWN";
+        throw new Error(`Gemini API 回傳空白內容 (${endpointTag}, finishReason=${reason})`);
       }
 
       // Concatenate non-thought text parts
@@ -826,7 +1128,7 @@
         .trim();
 
       if (!text) {
-        throw new Error("Gemini API response contained no GLSL text.");
+        throw new Error(`Gemini API 回應不含文字內容 (${endpointTag})`);
       }
       return text;
     }
@@ -834,35 +1136,33 @@
     async _callOpenAI(messages) {
       const apiKey = this.config.openaiApiKey;
       if (!apiKey) {
-        throw new Error("尚未設定 OpenAI API Key，請開啟右上角 API 設定填入或切換至 Demo 離線模式。");
+        throw new Error("尚未設定 OpenAI API Key，請開啟右上角齒輪設定填入或切換至 Demo 離線模式。");
       }
 
       const baseUrl = (this.config.openaiBaseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
-      const model = this.config.openaiModel || "gpt-4o-mini";
+      const model = (this.config.openaiModel || "gpt-4o-mini").trim();
 
-      const resp = await window.fetch(`${baseUrl}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`
-        },
-        body: JSON.stringify({
-          model,
-          messages: [{ role: "system", content: SYSTEM_PROMPT }, ...messages],
-          temperature: 0.82,
-          max_tokens: 4096
-        })
-      });
+      let resp;
+      try {
+        resp = await window.fetch(`${baseUrl}/chat/completions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`
+          },
+          body: JSON.stringify({
+            model,
+            messages: [{ role: "system", content: SYSTEM_PROMPT }, ...messages],
+            temperature: 0.8,
+            max_tokens: 4096
+          })
+        });
+      } catch (netErr) {
+        throw new Error(`OpenAI 網路連線失敗 (${baseUrl}/chat/completions): ${netErr && netErr.message ? netErr.message : String(netErr)}`);
+      }
 
       if (!resp.ok) {
-        let detail = `HTTP ${resp.status}`;
-        try {
-          const errJson = await resp.json();
-          if (errJson && errJson.error && errJson.error.message) {
-            detail = errJson.error.message;
-          }
-        } catch (_) {}
-        throw new Error(`OpenAI API Error: ${detail}`);
+        throw await this._parseHttpError(resp, "OpenAI API", `${model} @ /chat/completions`);
       }
 
       const data = await resp.json();
@@ -874,43 +1174,139 @@
         data.choices[0].message.content;
 
       if (!content || typeof content !== "string") {
-        throw new Error("OpenAI API returned empty message content.");
+        throw new Error(`OpenAI API 回傳空白內容 (model=${model})`);
       }
       return content.trim();
     }
 
     /* =======================================================================
-       GLSL Code & Title Extraction + Sandbox Self-Repair Diagnostic Demo
+       Robust GLSL Code & Title Extraction (Strips Markdown Fences & Prose)
        ======================================================================= */
     _extractGlslAndTitle(rawText, operator, gen, slotIdx) {
-      let cleaned = rawText.trim();
+      const normalizedRaw = String(rawText || "").replace(/\r\n/g, "\n");
 
-      // Extract from ```glsl ... ``` or ``` ... ``` block if present
-      const fenceMatch = cleaned.match(/```(?:glsl|frag|c)?\s*([\s\S]*?)```/i);
-      if (fenceMatch && fenceMatch[1]) {
-        cleaned = fenceMatch[1].trim();
-      }
-
+      // 1. Extract optional // NAME: <Title> | <Subtitle> anywhere in the response
       let name = operator === "Mutation" ? `突變異想 G${gen}-${slotIdx + 1}` : `混種交響 G${gen}-${slotIdx + 1}`;
       let subtitle = operator === "Mutation" ? "Mutated Offspring" : "Crossover Hybrid";
 
-      const nameLine = rawText.match(/\/\/\s*NAME\s*:\s*([^|\n\r]+)(?:\|\s*([^\n\r]+))?/i);
+      const nameLine = normalizedRaw.match(/\/\/\s*NAME\s*:\s*([^|\n]+)(?:\|\s*([^\n]+))?/i);
       if (nameLine) {
         if (nameLine[1] && nameLine[1].trim()) {
-          name = nameLine[1].trim().slice(0, 18);
+          name = nameLine[1].trim().replace(/[`*]/g, "").slice(0, 18);
         }
         if (nameLine[2] && nameLine[2].trim()) {
-          subtitle = nameLine[2].trim().slice(0, 32);
+          subtitle = nameLine[2].trim().replace(/[`*]/g, "").slice(0, 32);
         }
       }
 
-      // Remove // NAME: line from shader source or keep as valid GLSL comment
-      const precIdx = cleaned.indexOf("precision ");
-      if (precIdx > 0 && !cleaned.slice(0, precIdx).trim().startsWith("//")) {
-        cleaned = cleaned.slice(precIdx);
+      // 2. If Markdown fenced code blocks (```glsl ... ```, ```shader ... ```, ``` ... ```) exist,
+      //    score all blocks and choose the one containing the actual GLSL fragment shader.
+      let candidate = normalizedRaw;
+      const fenceRegex = /```[^\n`]*\n([\s\S]*?)```/g;
+      const blocks = [];
+      let match;
+      while ((match = fenceRegex.exec(normalizedRaw)) !== null) {
+        if (match[1] && match[1].trim()) {
+          blocks.push(match[1].trim());
+        }
       }
 
-      return { code: cleaned, name, subtitle };
+      if (blocks.length > 0) {
+        const scoreBlock = (b) => {
+          let s = b.length * 0.001;
+          if (/void\s+main\s*\(/.test(b)) s += 100;
+          if (/\bgl_FragColor\b/.test(b)) s += 60;
+          if (/\buniform\s+/.test(b)) s += 30;
+          if (/\bprecision\s+(?:lowp|mediump|highp)\s+float/.test(b)) s += 20;
+          return s;
+        };
+        blocks.sort((a, b) => scoreBlock(b) - scoreBlock(a));
+        candidate = blocks[0];
+      }
+
+      // 3. Remove any residual/unclosed Markdown backtick fence lines (e.g. ```glsl or ```)
+      candidate = candidate.replace(/^\s*```[^\n]*$/gm, "").trim();
+
+      // 4. Strip leading non-GLSL natural-language prose before the first valid GLSL directive/declaration
+      const lines = candidate.split("\n");
+      const glslStartPattern =
+        /^\s*(?:#\s*(?:ifdef|ifndef|if|define|extension|version)|precision\s+(?:lowp|mediump|highp)\s+float|uniform\s+|varying\s+|const\s+|attribute\s+|struct\s+|(?:void|float|int|bool|vec[234]|ivec[234]|bvec[234]|mat[234])\s+[A-Za-z_])/;
+
+      let startLineIdx = 0;
+      for (let i = 0; i < lines.length; i++) {
+        if (glslStartPattern.test(lines[i])) {
+          startLineIdx = i;
+          break;
+        }
+      }
+      candidate = lines.slice(startLineIdx).join("\n").trim();
+
+      // 5. Strip trailing prose/explanations after the closing `}` of `void main(...) { ... }`
+      candidate = this._trimAfterLastTopLevelFunction(candidate);
+
+      // 6. Ensure mandatory WebGL 1.0 float precision qualifier is present
+      if (!/precision\s+(?:lowp|mediump|highp)\s+float\s*;/.test(candidate)) {
+        candidate = `precision mediump float;\n${candidate}`;
+      }
+
+      return { code: candidate.trim(), name, subtitle };
+    }
+
+    /**
+     * Walks GLSL source ignoring `//` and `/* ... * /` comments to locate the exact closing `}`
+     * of the final top-level function (`void main()`), discarding any trailing prose after it.
+     */
+    _trimAfterLastTopLevelFunction(source) {
+      const mainMatch = /void\s+main\s*\(/.exec(source);
+      const scanFrom = mainMatch ? mainMatch.index : 0;
+
+      let depth = 0;
+      let seenMainBrace = false;
+      let endIdx = -1;
+      let i = scanFrom;
+      const len = source.length;
+
+      while (i < len) {
+        const ch = source[i];
+        const next = i + 1 < len ? source[i + 1] : "";
+
+        // Skip single-line comment
+        if (ch === "/" && next === "/") {
+          i += 2;
+          while (i < len && source[i] !== "\n") i++;
+          continue;
+        }
+
+        // Skip multi-line comment
+        if (ch === "/" && next === "*") {
+          i += 2;
+          while (i + 1 < len && !(source[i] === "*" && source[i + 1] === "/")) i++;
+          i += 2;
+          continue;
+        }
+
+        if (ch === "{") {
+          depth++;
+          seenMainBrace = true;
+        } else if (ch === "}") {
+          depth--;
+          if (seenMainBrace && depth === 0) {
+            endIdx = i;
+            if (mainMatch) {
+              // Found exact closing brace of void main()!
+              break;
+            }
+          } else if (depth < 0) {
+            depth = 0;
+          }
+        }
+        i++;
+      }
+
+      if (endIdx !== -1) {
+        return source.slice(0, endIdx + 1).trim();
+      }
+      return source.trim();
     }
 
     /**
