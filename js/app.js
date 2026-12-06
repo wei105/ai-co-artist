@@ -908,7 +908,10 @@
           provider: state.modalSelectedProvider,
           apiKey: isGemini ? dom.geminiKeyInput.value.trim() : dom.openaiKeyInput.value.trim(),
           model: isGemini ? dom.geminiModelInput.value.trim() : dom.openaiModelInput.value.trim(),
-          baseUrl: dom.openaiBaseUrlInput.value.trim()
+          baseUrl: dom.openaiBaseUrlInput.value.trim(),
+          onProgress: (msg) => {
+            dom.apiTestFeedback.textContent = msg;
+          }
         });
 
         if (isGemini && res.resolvedModel) {
@@ -928,7 +931,8 @@
           Array.isArray(res.availableModels) && res.availableModels.length > 0
             ? ` · 偵測到可用模型：${res.availableModels.slice(0, 4).join(", ")}`
             : "";
-        dom.apiTestFeedback.textContent = `✓ HTTP 200 連線成功！目前驗證模型：${res.resolvedModel}${switchMsg}${listPreview}`;
+        const timeTag = res.elapsedSec ? `（耗時 ${res.elapsedSec}s）` : "";
+        dom.apiTestFeedback.textContent = `✓ HTTP 200 連線成功${timeTag}！目前驗證模型：${res.resolvedModel}${switchMsg}${listPreview}`;
       } catch (err) {
         dom.apiTestFeedback.className = "api-test-feedback is-err";
         dom.apiTestFeedback.textContent = `✕ ${err && err.message ? err.message : String(err)}`;

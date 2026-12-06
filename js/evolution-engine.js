@@ -867,6 +867,29 @@
     }
 
     /**
+     * Fetch wrapper with AbortController timeout so requests never hang indefinitely.
+     */
+    async _fetchWithTimeout(url, options, timeoutMs) {
+      const ms = timeoutMs || 30000;
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timerId = controller
+        ? window.setTimeout(() => controller.abort(), ms)
+        : null;
+
+      try {
+        const fetchOpts = controller ? { ...options, signal: controller.signal } : options;
+        return await window.fetch(url, fetchOpts);
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          throw new Error(`請求逾時（超過 ${(ms / 1000).toFixed(0)} 秒未回應），請檢查網路連線、VPN 或防火牆設定。`);
+        }
+        throw err;
+      } finally {
+        if (timerId !== null) window.clearTimeout(timerId);
+      }
+    }
+
+    /**
      * Queries Google Gemini `v1beta/models` to list available text generation models for this API key.
      */
     async discoverGeminiModels(apiKeyOverride) {
@@ -875,12 +898,16 @@
         throw new Error("尚未提供 Gemini API Key，無法查詢可用模型清單。");
       }
 
-      const resp = await window.fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100", {
-        method: "GET",
-        headers: {
-          "x-goog-api-key": key
-        }
-      });
+      const resp = await this._fetchWithTimeout(
+        "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
+        {
+          method: "GET",
+          headers: {
+            "x-goog-api-key": key
+          }
+        },
+        15000
+      );
 
       if (!resp.ok) {
         throw await this._parseHttpError(resp, "Gemini API", "GET v1beta/models");
@@ -938,6 +965,8 @@
      */
     async testApiConnection(override) {
       const provider = (override && override.provider) || this.config.provider;
+      const onProgress = override && typeof override.onProgress === "function" ? override.onProgress : null;
+      const startedAt = performance.now();
 
       if (provider === "gemini") {
         const key = ((override && override.apiKey) || this.config.geminiApiKey || "").trim();
@@ -946,6 +975,7 @@
           throw new Error("請先輸入 Gemini API Key 再進行連線測試。");
         }
 
+        if (onProgress) onProgress("步驟 1/2：正在查詢 Gemini v1beta/models 可用模型清單...");
         const discovery = await this.discoverGeminiModels(key);
         let autoSwitchedFrom = null;
         if (discovery.models.length > 0 && !discovery.models.includes(model)) {
@@ -953,19 +983,27 @@
           model = discovery.bestModel;
         }
 
-        // Send minimal ping to confirm generateContent works with HTTP 200
+        if (onProgress) {
+          onProgress(`步驟 2/2：已偵測到 ${discovery.models.length} 個可用模型，正在實測「${model}」生成回應...`);
+        }
+
+        // Send minimal ping with 18s timeout to confirm generateContent works with HTTP 200
         const pingUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-        const pingResp = await window.fetch(pingUrl, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-goog-api-key": key
+        const pingResp = await this._fetchWithTimeout(
+          pingUrl,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-goog-api-key": key
+            },
+            body: JSON.stringify({
+              contents: [{ role: "user", parts: [{ text: "Say OK." }] }],
+              generationConfig: { maxOutputTokens: 64 }
+            })
           },
-          body: JSON.stringify({
-            contents: [{ role: "user", parts: [{ text: "Reply OK" }] }],
-            generationConfig: { maxOutputTokens: 16 }
-          })
-        });
+          18000
+        );
 
         if (!pingResp.ok) {
           const err = await this._parseHttpError(pingResp, "Gemini API", `models/${model}:generateContent`);
@@ -974,10 +1012,11 @@
           throw err;
         }
 
+        const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(1);
         const note = autoSwitchedFrom
           ? `（原模型 ${autoSwitchedFrom} 不支援此金鑰，已自動切換為 ${model}）`
           : "";
-        this._pushLog("PASS", `[API 測試成功] Gemini HTTP 200 連線正常，使用模型：${model}${note}`);
+        this._pushLog("PASS", `[API 測試成功] Gemini HTTP 200（${elapsedSec}s），使用模型：${model}${note}`);
         this._notifyMonitor();
 
         return {
@@ -985,6 +1024,7 @@
           provider: "gemini",
           resolvedModel: model,
           autoSwitchedFrom,
+          elapsedSec,
           availableModels: discovery.models.slice(0, 12)
         };
       }
@@ -998,18 +1038,23 @@
         throw new Error("請先輸入 OpenAI API Key 再進行連線測試。");
       }
 
-      const resp = await window.fetch(`${baseUrl}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${key}`
+      if (onProgress) onProgress(`正在測試 OpenAI 相容端點（模型：${model}）...`);
+      const resp = await this._fetchWithTimeout(
+        `${baseUrl}/chat/completions`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${key}`
+          },
+          body: JSON.stringify({
+            model,
+            messages: [{ role: "user", content: "Reply OK" }],
+            max_tokens: 16
+          })
         },
-        body: JSON.stringify({
-          model,
-          messages: [{ role: "user", content: "Reply OK" }],
-          max_tokens: 8
-        })
-      });
+        18000
+      );
 
       if (!resp.ok) {
         const err = await this._parseHttpError(resp, "OpenAI API", `${model} chat/completions`);
@@ -1018,12 +1063,14 @@
         throw err;
       }
 
-      this._pushLog("PASS", `[API 測試成功] OpenAI HTTP 200 連線正常，使用模型：${model}`);
+      const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(1);
+      this._pushLog("PASS", `[API 測試成功] OpenAI HTTP 200（${elapsedSec}s），使用模型：${model}`);
       this._notifyMonitor();
       return {
         ok: true,
         provider: "openai",
         resolvedModel: model,
+        elapsedSec,
         availableModels: [model]
       };
     }
@@ -1052,23 +1099,27 @@
 
       let resp;
       try {
-        resp = await window.fetch(url, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-goog-api-key": apiKey
-          },
-          body: JSON.stringify({
-            systemInstruction: {
-              parts: [{ text: SYSTEM_PROMPT }]
+        resp = await this._fetchWithTimeout(
+          url,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-goog-api-key": apiKey
             },
-            contents,
-            generationConfig: {
-              temperature: 0.8,
-              maxOutputTokens: 8192
-            }
-          })
-        });
+            body: JSON.stringify({
+              systemInstruction: {
+                parts: [{ text: SYSTEM_PROMPT }]
+              },
+              contents,
+              generationConfig: {
+                temperature: 0.8,
+                maxOutputTokens: 8192
+              }
+            })
+          },
+          45000
+        );
       } catch (netErr) {
         throw new Error(`Gemini 網路連線失敗 (${endpointTag}): ${netErr && netErr.message ? netErr.message : String(netErr)}`);
       }
