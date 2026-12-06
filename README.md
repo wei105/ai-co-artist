@@ -1,5 +1,7 @@
 # AI Co-Artist — Interactive GLSL Shader Animation Evolution
 
+🔗 **線上展示網址（Live Demo）**：[https://wei105.github.io/ai-co-artist/](https://wei105.github.io/ai-co-artist/)
+
 復現論文 ***《AI Co-Artist: A LLM-Powered Framework for Interactive GLSL Shader Animation Evolution》*** 之純前端互動式 WebGL 演化工作台。
 
 ## 核心功能特色
