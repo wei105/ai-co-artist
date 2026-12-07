@@ -12,14 +12,14 @@
 
   window.AICoArtist = window.AICoArtist || {};
 
-  // Map Gen 0 IDs to semantic style lineages for smart parent-aware offline selection
+  // Map Gen 0 IDs to semantic music-genre & art-medium lineages
   const LINEAGE_BY_ID = {
-    "gen0-01": ["geometric"],
-    "gen0-02": ["fluid"],
-    "gen0-03": ["particle"],
-    "gen0-04": ["tunnel"],
-    "gen0-05": ["fractal"],
-    "gen0-06": ["plasma"]
+    "gen0-01": ["classical", "ink"],
+    "gen0-02": ["cartoon", "pop"],
+    "gen0-03": ["particle", "ambient"],
+    "gen0-04": ["tunnel", "electronic"],
+    "gen0-05": ["lofi", "sunset"],
+    "gen0-06": ["classical", "stainedglass"]
   };
 
   const OFFLINE_EVOLUTION_SHADERS = [
@@ -86,58 +86,66 @@ void main() {
     {
       id: "gen1-02",
       targetGen: 1,
-      name: "極光磁流體",
-      subtitle: "Aurora Ferrofluid",
-      slug: "aurora-ferrofluid",
-      tags: ["fluid", "plasma"],
+      name: "水墨飛櫻",
+      subtitle: "Ink Sakura Breeze",
+      slug: "ink-sakura-breeze",
+      tags: ["classical", "ink", "lofi"],
       fragmentSource: `precision highp float;
 uniform float iTime;
 uniform vec2 iResolution;
 uniform float u_audio;
 
-float ferroHeight(vec2 p, float t, float audio) {
-  float r = length(p);
-  float a = atan(p.y, p.x);
-  float spikes = sin(a * 8.0 + t * 2.1 + sin(r * 9.0 - t * 3.2) * (1.4 + audio * 2.2));
-  spikes += 0.55 * cos(a * 14.0 - t * 3.4 + audio * 4.5);
+mat2 rot(float a) {
+  float s = sin(a);
+  float c = cos(a);
+  return mat2(c, -s, s, c);
+}
 
-  vec2 q = p * (2.2 - audio * 0.4);
-  for (int i = 0; i < 4; i++) {
-    float fi = float(i) + 1.0;
-    q += (0.35 / fi) * vec2(sin(q.y * 2.4 + t * 1.1), cos(q.x * 2.4 - t * 0.9));
-  }
-  float ripples = sin(length(q) * 5.5 - t * 3.6 - audio * 4.0);
-  return spikes * exp(-r * 1.6) * (0.6 + audio * 0.95) + ripples * 0.45;
+float hash21(vec2 p) {
+  p = fract(p * vec2(127.1, 311.7));
+  p += dot(p, p + 41.3);
+  return fract(p.x * p.y);
 }
 
 void main() {
   vec2 uv = (gl_FragCoord.xy - 0.5 * iResolution.xy) / min(iResolution.x, iResolution.y);
   float audio = clamp(u_audio, 0.0, 1.0);
-  float t = iTime * 0.95;
 
-  float e = 0.01;
-  float h = ferroHeight(uv, t, audio);
-  float hx = ferroHeight(uv + vec2(e, 0.0), t, audio);
-  float hy = ferroHeight(uv + vec2(0.0, e), t, audio);
+  // Soft warm parchment & pale sakura dawn wash
+  vec3 topCol = vec3(0.96, 0.90, 0.91);
+  vec3 botCol = vec3(0.95, 0.92, 0.85);
+  vec3 col = mix(botCol, topCol, smoothstep(-0.5, 0.5, uv.y));
 
-  vec3 n = normalize(vec3(-(hx - h) / e * 0.09, -(hy - h) / e * 0.09, 1.0));
-  vec3 l1 = normalize(vec3(sin(t), cos(t * 0.8), 0.75));
-  vec3 viewDir = vec3(0.0, 0.0, 1.0);
+  // Soft sumi-e ink brush arc sweeping diagonally
+  float branch = abs(uv.y - (0.18 * sin(uv.x * 2.6 + 0.6) - 0.08 + 0.04 * cos(uv.x * 6.0)));
+  float inkStroke = smoothstep(0.032 + 0.01 * sin(uv.x * 8.0), 0.008, branch);
+  col = mix(col, vec3(0.18, 0.16, 0.20), inkStroke * 0.72);
 
-  float fresnel = pow(max(1.0 - max(dot(n, viewDir), 0.0), 0.0001), 2.6);
-  float spec = pow(max(dot(reflect(-l1, n), viewDir), 0.0001), 26.0);
+  // Gentle watercolor ink-blossom rings pulsing with music
+  float ringD = abs(length(uv - vec2(-0.15, 0.10)) - (0.24 + audio * 0.14));
+  col = mix(col, vec3(0.94, 0.62, 0.72), smoothstep(0.06, 0.0, ringD) * (0.25 + audio * 0.45));
 
-  vec3 irid = 0.5 + 0.5 * cos(6.28318 * (h * 0.45 + audio * 0.4 + vec3(0.0, 0.28, 0.58)));
-  vec3 darkMetal = vec3(0.03, 0.06, 0.12);
+  // Drifting Sakura Petals across 2 parallax wind layers
+  for (int layer = 0; layer < 2; layer++) {
+    float fl = float(layer);
+    vec2 pUv = uv * (4.5 + fl * 3.0) + vec2(-iTime * (0.55 + fl * 0.25), iTime * (0.35 + fl * 0.18));
+    vec2 id = floor(pUv);
+    vec2 gv = fract(pUv) - 0.5;
+    float rnd = hash21(id + fl * 17.3);
 
-  vec3 col = mix(darkMetal, irid, clamp(fresnel * 1.8 + 0.25 + audio * 0.45, 0.0, 1.0));
-  col += spec * mix(vec3(0.3, 1.0, 0.85), vec3(1.0, 0.45, 0.85), audio) * (0.85 + audio * 1.4);
+    vec2 petalPos = gv - 0.28 * vec2(sin(iTime * 1.4 + rnd * 10.0), cos(iTime * 1.1 + rnd * 8.0));
+    petalPos *= rot(iTime * (1.2 + rnd) + rnd * 6.28);
+    // Elongated teardrop sakura petal SDF
+    vec2 q = petalPos * vec2(1.0, 1.85);
+    float dPetal = length(q) - (0.09 + audio * 0.045) * (0.65 + 0.5 * fract(rnd * 9.1));
+    float mask = smoothstep(0.015, -0.005, dPetal) * step(0.32, rnd);
 
-  float rimArc = (0.008 + audio * 0.026) / (abs(h) + 0.055);
-  col += rimArc * irid * (0.35 + audio * 0.9);
+    vec3 petalCol = mix(vec3(0.99, 0.72, 0.80), vec3(0.96, 0.44, 0.58), fract(rnd * 5.3) * (0.6 + audio * 0.4));
+    col = mix(col, petalCol, mask * 0.9);
+  }
 
-  col = 1.0 - exp(-col * 1.25);
-  gl_FragColor = vec4(col, 1.0);
+  col *= 1.0 - 0.10 * dot(uv, uv);
+  gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }`
     },
 
@@ -267,51 +275,61 @@ void main() {
     {
       id: "gen1-05",
       targetGen: 1,
-      name: "琉璃碎形蓮華",
-      subtitle: "Crystalline Fractal Lotus",
-      slug: "crystalline-fractal-lotus",
-      tags: ["fractal", "particle"],
+      name: "漫畫彩虹雲朵",
+      subtitle: "Comic Rainbow Pop",
+      slug: "comic-rainbow-pop",
+      tags: ["cartoon", "pop", "sunset"],
       fragmentSource: `precision highp float;
 uniform float iTime;
 uniform vec2 iResolution;
 uniform float u_audio;
 
-mat2 rot(float a) {
-  float s = sin(a);
-  float c = cos(a);
-  return mat2(c, -s, s, c);
-}
-
 void main() {
   vec2 uv = (gl_FragCoord.xy - 0.5 * iResolution.xy) / min(iResolution.x, iResolution.y);
   float audio = clamp(u_audio, 0.0, 1.0);
-  vec2 uv0 = uv;
 
-  // Polar petal symmetry + iterative crystal folding
-  float a = atan(uv.y, uv.x);
-  float r = length(uv);
-  float petals = 8.0;
-  a = abs(mod(a + iTime * 0.18, 6.2831853 / petals) - 3.1415926 / petals);
-  vec2 p = vec2(cos(a), sin(a)) * r * (1.8 - audio * 0.38);
+  // Bright pastel cartoon sky
+  vec3 col = mix(vec3(0.62, 0.92, 1.0), vec3(0.36, 0.76, 0.99), smoothstep(-0.4, 0.5, uv.y));
+  vec3 ink = vec3(0.14, 0.12, 0.24);
 
-  vec3 col = vec3(0.0);
-  for (int i = 0; i < 6; i++) {
-    float fi = float(i);
-    p = abs(p) * (1.34 - audio * 0.14) - vec2(0.32, 0.22 + 0.06 * sin(iTime * 0.9 + fi));
-    p *= rot(0.42 + audio * 0.36 + iTime * 0.12);
-
-    float petalArc = abs(length(p - vec2(0.15, 0.0)) - 0.24);
-    float sparkDot = length(p) - (0.02 + audio * 0.04);
-    float d = min(petalArc, abs(sparkDot));
-
-    float intensity = (0.007 + audio * 0.015) / (d + 0.005);
-    vec3 tint = 0.55 + 0.45 * cos(6.28318 * (r * 0.9 + fi * 0.16 - iTime * 0.2 + audio * 0.5 + vec3(0.12, 0.45, 0.78)));
-    col += intensity * tint * pow(0.82, fi);
+  // Bouncing Cel-Shaded Rainbow Arches
+  vec2 arcUv = uv - vec2(0.0, -0.24 + audio * 0.06);
+  float r = length(arcUv);
+  if (arcUv.y > -0.02) {
+    float bandWidth = 0.052 + audio * 0.012;
+    for (int i = 0; i < 5; i++) {
+      float fi = float(i);
+      float outerR = 0.56 - fi * bandWidth;
+      float innerR = outerR - bandWidth;
+      float inBand = smoothstep(outerR + 0.005, outerR - 0.004, r) * smoothstep(innerR - 0.004, innerR + 0.005, r);
+      vec3 rCol = 0.58 + 0.40 * cos(6.28318 * (fi * 0.16 + iTime * 0.06 + vec3(0.0, 0.33, 0.67)));
+      col = mix(col, rCol, inBand);
+      col = mix(col, ink, smoothstep(0.008, 0.002, abs(r - outerR)));
+    }
+    col = mix(col, ink, smoothstep(0.008, 0.002, abs(r - (0.56 - 5.0 * bandWidth))));
   }
 
-  col = 1.0 - exp(-col * 0.72);
-  col *= 1.0 - 0.24 * dot(uv0, uv0);
-  gl_FragColor = vec4(col, 1.0);
+  // Fluffy Bouncing Cartoon Clouds with Bold Ink Outlines
+  for (int c = 0; c < 2; c++) {
+    float fc = float(c);
+    float side = fc == 0.0 ? -1.0 : 1.0;
+    vec2 base = vec2(side * 0.34, -0.20 + 0.04 * sin(iTime * 2.5 + fc * 3.1) + audio * 0.07);
+    float dCloud = length(uv - base) - (0.11 + audio * 0.02);
+    dCloud = min(dCloud, length(uv - (base + vec2(-0.085, -0.025))) - 0.085);
+    dCloud = min(dCloud, length(uv - (base + vec2(0.085, -0.025))) - 0.085);
+
+    col = mix(col, vec3(1.0, 0.99, 0.97), smoothstep(0.006, -0.005, dCloud));
+    col = mix(col, ink, smoothstep(0.013, 0.005, abs(dCloud)));
+  }
+
+  // Twinkling Comic Sparkles in the Sky
+  vec2 sUv = uv * 6.0;
+  vec2 sGv = fract(sUv) - 0.5;
+  float crossStar = min(length(sGv * vec2(1.0, 4.0)), length(sGv * vec2(4.0, 1.0))) - (0.08 + audio * 0.06);
+  float showSpark = step(0.15, uv.y);
+  col = mix(col, vec3(1.0, 0.96, 0.45), smoothstep(0.01, -0.01, crossStar) * showSpark * 0.85);
+
+  gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }`
     },
 
@@ -429,10 +447,10 @@ void main() {
     {
       id: "gen2-02",
       targetGen: 2,
-      name: "生物發光深海渦流",
-      subtitle: "Bioluminescent Abyssal Swirl",
-      slug: "bioluminescent-abyssal-swirl",
-      tags: ["fluid", "particle", "fractal"],
+      name: "莫內睡蓮晨霧",
+      subtitle: "Monet Waterlily Mist",
+      slug: "monet-waterlily-mist",
+      tags: ["classical", "ink", "lofi", "sunset"],
       fragmentSource: `precision highp float;
 uniform float iTime;
 uniform vec2 iResolution;
@@ -447,41 +465,44 @@ float hash21(vec2 p) {
 void main() {
   vec2 uv = (gl_FragCoord.xy - 0.5 * iResolution.xy) / min(iResolution.x, iResolution.y);
   float audio = clamp(u_audio, 0.0, 1.0);
+  float t = iTime * 0.45;
 
-  vec2 p = uv * (2.2 - audio * 0.45);
-  float t = iTime * 0.75;
+  // Impressionist Pond Brushstrokes (Pastel Teal, Periwinkle, Warm Rose)
+  float stroke = sin(uv.x * 18.0 + sin(uv.y * 10.0 + t)) * cos(uv.y * 24.0 - t * 0.7);
+  vec3 pondBlue = vec3(0.28, 0.48, 0.58);
+  vec3 pondLavender = vec3(0.56, 0.52, 0.72);
+  vec3 sunriseGold = vec3(0.98, 0.82, 0.56);
 
-  // Domain-warped abyssal currents
-  vec2 w = p;
-  float ribbon = 0.0;
+  vec3 col = mix(pondBlue, pondLavender, 0.5 + 0.5 * sin(uv.y * 3.0 + stroke * 0.7));
+  col = mix(col, sunriseGold, smoothstep(0.1, 0.85, stroke) * (0.28 + audio * 0.42));
+
+  // Floating Painterly Waterlily Pads & Blooming Pink Lilies
   for (int i = 0; i < 5; i++) {
-    float fi = float(i) + 1.0;
-    w += (0.42 / fi) * vec2(
-      cos(w.y * fi * 1.6 + t + audio * 2.0),
-      sin(w.x * fi * 1.6 - t * 1.1 - audio * 1.7)
+    float fi = float(i);
+    vec2 center = vec2(
+      sin(fi * 2.1 + t * 0.25) * 0.36,
+      cos(fi * 1.7 - t * 0.2) * 0.26
     );
-    ribbon += 0.5 / (abs(sin(w.x * 2.2 + w.y * 2.0 + t)) * 18.0 + 1.1);
+    vec2 p = uv - center;
+    float r = length(p);
+    float a = atan(p.y, p.x);
+
+    // Notched lily pad
+    float padR = 0.105 + 0.012 * fi + audio * 0.025;
+    float notch = smoothstep(0.18, 0.32, abs(a - fi * 1.1));
+    float padMask = smoothstep(padR + 0.008, padR - 0.008, r) * notch;
+    vec3 padCol = mix(vec3(0.22, 0.52, 0.36), vec3(0.42, 0.68, 0.42), r / padR);
+    col = mix(col, padCol, padMask * 0.88);
+
+    // Blooming lotus petals in center of pad
+    float petalR = (0.045 + audio * 0.022) * (0.75 + 0.25 * cos(a * 7.0 + iTime));
+    float flowerMask = smoothstep(petalR + 0.006, petalR - 0.006, r);
+    vec3 flowerCol = mix(vec3(1.0, 0.92, 0.72), vec3(0.98, 0.66, 0.78), smoothstep(0.01, petalR, r));
+    col = mix(col, flowerCol, flowerMask);
   }
 
-  vec3 ocean = vec3(0.01, 0.06, 0.14);
-  vec3 bioCyan = vec3(0.04, 0.95, 0.82);
-  vec3 bioViolet = vec3(0.62, 0.22, 1.0);
-
-  vec3 col = ocean + ribbon * mix(bioCyan, bioViolet, 0.5 + 0.5 * sin(w.x + audio * 3.0)) * (0.55 + audio * 1.05);
-
-  // Bioluminescent plankton spores carried by the warped flow field
-  vec2 cellUv = w * 3.4;
-  vec2 cellId = floor(cellUv);
-  vec2 cellGv = fract(cellUv) - 0.5;
-  float rnd = hash21(cellId);
-  vec2 sporePos = 0.28 * vec2(sin(t * 2.0 + rnd * 6.28), cos(t * 1.7 + rnd * 9.4));
-  float sporeDist = length(cellGv - sporePos);
-
-  float sporeGlow = (0.004 + audio * 0.014) / (sporeDist * sporeDist + 0.004);
-  col += sporeGlow * mix(vec3(0.25, 1.0, 0.75), vec3(1.0, 0.52, 0.82), fract(rnd * 7.3 + audio));
-
-  col = 1.0 - exp(-col * 1.12);
-  gl_FragColor = vec4(col, 1.0);
+  col *= 1.0 - 0.12 * dot(uv, uv);
+  gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }`
     },
 

@@ -29,11 +29,11 @@
   const OFFLINE_EVOLUTION_DELAY_MS = 1500;
 
   const MUTATION_VARIATION_ANGLES = [
-    "Focus on prismatic chromatic dispersion, kaleidoscopic polar folding, and punchy bass-driven radial expansion.",
-    "Focus on silky domain-warped fluid distortion, iridescent cosine color cycling, and ripple shockwaves synced to u_audio.",
-    "Focus on multi-layered harmonic glow filaments, rotational shear warping, and dramatic color temperature shifts on beat.",
-    "Focus on iterative fractal echoes, deeper 3D parallax depth illusion, and luminous core blooms driven by u_audio.",
-    "Focus on high-contrast cybernetic neon interference patterns, spiral vortex twisting, and dynamic FOV zoom punches."
+    "Preserve the parent's artistic medium & mood (whether warm ink-wash, cel-shaded cartoon, golden sunset, stained glass, or cosmic neon) while innovating palette harmony and beat-synced motion.",
+    "Introduce graceful symmetry folding, layered depth parallax, and expressive u_audio scale/bounce dynamics faithful to the parent's musical vibe.",
+    "Enhance color richness, atmospheric lighting, and rhythmic accents synced to u_audio without forcing a dark neon look onto bright/painterly parents.",
+    "Add playful or lyrical secondary motifs (e.g., drifting petals, sparkles, bokeh, light shafts, or geometric rings) reacting organically to u_audio.",
+    "Evolve the parent's composition with bolder spatial framing, dynamic contrast, and stronger beat-driven motion."
   ];
 
   const CROSSOVER_VARIATION_ANGLES = [
