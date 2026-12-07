@@ -937,16 +937,12 @@
         const switchMsg = res.autoSwitchedFrom
           ? `（原模型 ${res.autoSwitchedFrom} 不適用，已自動改選 ${res.resolvedModel}）`
           : "";
-        if (res.rateLimitedCooldownSec) {
-          dom.apiTestFeedback.textContent = `✓ 金鑰與模型「${res.resolvedModel}」皆正常可用！剛剛觸發免費版 15 次/分上限，約 ${res.rateLimitedCooldownSec} 秒後即自動恢復（已啟用逐格獨立生成與自動冷卻保護）。`;
-        } else {
-          const listPreview =
-            Array.isArray(res.availableModels) && res.availableModels.length > 0
-              ? ` · 偵測到可用模型：${res.availableModels.slice(0, 4).join(", ")}`
-              : "";
-          const timeTag = res.elapsedSec ? `（耗時 ${res.elapsedSec}s）` : "";
-          dom.apiTestFeedback.textContent = `✓ HTTP 200 連線成功${timeTag}！目前驗證模型：${res.resolvedModel}${switchMsg}${listPreview}`;
-        }
+        const listPreview =
+          Array.isArray(res.availableModels) && res.availableModels.length > 0
+            ? ` · 偵測到可用模型：${res.availableModels.slice(0, 4).join(", ")}`
+            : "";
+        const timeTag = res.elapsedSec ? `（耗時 ${res.elapsedSec}s）` : "";
+        dom.apiTestFeedback.textContent = `✓ HTTP 200 連線成功${timeTag}！目前驗證模型：${res.resolvedModel}${switchMsg}${listPreview}`;
       } catch (err) {
         dom.apiTestFeedback.className = "api-test-feedback is-err";
         dom.apiTestFeedback.textContent = `✕ ${err && err.message ? err.message : String(err)}`;

@@ -29,11 +29,11 @@
   const OFFLINE_EVOLUTION_DELAY_MS = 1500;
 
   const MUTATION_VARIATION_ANGLES = [
-    "Preserve the parent's artistic medium & mood (whether warm ink-wash, cel-shaded cartoon, golden sunset, stained glass, or cosmic neon) while innovating palette harmony and beat-synced motion.",
-    "Introduce graceful symmetry folding, layered depth parallax, and expressive u_audio scale/bounce dynamics faithful to the parent's musical vibe.",
-    "Enhance color richness, atmospheric lighting, and rhythmic accents synced to u_audio without forcing a dark neon look onto bright/painterly parents.",
-    "Add playful or lyrical secondary motifs (e.g., drifting petals, sparkles, bokeh, light shafts, or geometric rings) reacting organically to u_audio.",
-    "Evolve the parent's composition with bolder spatial framing, dynamic contrast, and stronger beat-driven motion."
+    "Focus on prismatic chromatic dispersion, kaleidoscopic polar folding, and punchy bass-driven radial expansion.",
+    "Focus on silky domain-warped fluid distortion, iridescent cosine color cycling, and ripple shockwaves synced to u_audio.",
+    "Focus on multi-layered harmonic glow filaments, rotational shear warping, and dramatic color temperature shifts on beat.",
+    "Focus on iterative fractal echoes, deeper 3D parallax depth illusion, and luminous core blooms driven by u_audio.",
+    "Focus on high-contrast cybernetic neon interference patterns, spiral vortex twisting, and dynamic FOV zoom punches."
   ];
 
   const CROSSOVER_VARIATION_ANGLES = [
@@ -507,9 +507,7 @@
     }
 
     /* =======================================================================
-       Mode A: Live LLM Semantic Evolution (1 Dedicated Focused API Call per Canvas)
-       Paced sequentially with automatic HTTP 429 cooldown so each canvas receives
-       full LLM creative focus, updates live one-by-one, and avoids Free Tier bursts.
+       Mode A: Live LLM Semantic Evolution + Up to 5x Sandbox Repair Loop
        ======================================================================= */
     async _runLiveApiEvolution(ctx) {
       const {
@@ -526,44 +524,22 @@
       } = ctx;
       const parentIds = elites.map((p) => p.id);
 
-      // Merge parent tags for lineage continuity
-      const combinedTags = [];
-      elites.forEach((p) => {
-        window.AICoArtist.getShaderTags(p).forEach((t) => {
-          if (!combinedTags.includes(t)) combinedTags.push(t);
-        });
-      });
-
-      // Mark all pending target slots as queued so user sees clear progress
-      targetIndices.forEach((slotIdx, orderIdx) => {
-        if (onSlotState) {
-          onSlotState(slotIdx, {
-            evolving: true,
-            label: orderIdx === 0 ? `LLM ${operator} 生成中...` : `排隊等候演化 (${orderIdx + 1}/${targetIndices.length})`,
-            sublabel: orderIdx === 0 ? "Dedicated Single-Shader Call" : "依序獨立生成以確保最高畫質與額度穩定"
-          });
-        }
-      });
-
-      // Process each unselected canvas with its own dedicated single-shader API call
-      // (Gemini: gentle sequential pacing; OpenAI: fast sequential/short gap)
-      const paceMs = this.config.provider === "gemini" ? 1200 : 250;
-
-      for (let orderIdx = 0; orderIdx < targetIndices.length; orderIdx++) {
-        const slotIdx = targetIndices[orderIdx];
+      const tasks = targetIndices.map(async (slotIdx, orderIdx) => {
         const slotTag = population[slotIdx].slotLabel;
         const fallbackCandidate = offlinePool[orderIdx];
 
-        if (orderIdx > 0) {
-          await this._sleep(paceMs);
-        }
-
         if (onSlotState) {
           onSlotState(slotIdx, {
             evolving: true,
-            label: `LLM ${operator} 生成中 (${orderIdx + 1}/${targetIndices.length})`,
-            sublabel: "Dedicated Single-Shader Call · Generating GLSL"
+            label: `LLM ${operator} 生成中...`,
+            sublabel: "Attempt 1 · Generating GLSL"
           });
+        }
+
+        // Gentle stagger (900ms) for Gemini Free Tier RPM friendliness; 180ms for OpenAI
+        const staggerMs = this.config.provider === "gemini" ? 900 : 180;
+        if (orderIdx > 0) {
+          await this._sleep(orderIdx * staggerMs);
         }
 
         const outcome = await this._generateWithSandboxRetry({
@@ -576,6 +552,14 @@
           fallbackCandidate,
           genRecord,
           onSlotState
+        });
+
+        // Merge parent tags for lineage continuity
+        const combinedTags = [];
+        elites.forEach((p) => {
+          window.AICoArtist.getShaderTags(p).forEach((t) => {
+            if (!combinedTags.includes(t)) combinedTags.push(t);
+          });
         });
 
         const evolvedShader = {
@@ -593,7 +577,7 @@
 
         let statusText = "Evolved · 初次編譯通過 ✓";
         if (outcome.usedFallback) {
-          statusText = outcome.fallbackReason || `Safe Fallback（安全範本保底）`;
+          statusText = `Safe Fallback（重試 ${MAX_SANDBOX_RETRIES} 次後保底）`;
         } else if (outcome.retriesUsed > 0) {
           statusText = `Evolved · 第 ${outcome.retriesUsed}/${MAX_SANDBOX_RETRIES} 次重試修復通過 ✓`;
         }
@@ -602,141 +586,22 @@
           slotIdx,
           slotLabel: slotTag,
           shaderName: evolvedShader.name,
-          promptNote: "Live API 獨立畫布生成 Prompt",
+          promptNote: "Live API 實際送出之 Prompt",
           userPrompt: outcome.initialUserPrompt,
-          repairAttempts: outcome.repairAttempts || []
+          repairAttempts: outcome.repairAttempts
         });
 
         slotOutcomeMap.set(slotIdx, {
           shader: evolvedShader,
           statusText,
-          retriesUsed: outcome.retriesUsed || 0
+          retriesUsed: outcome.retriesUsed
         });
 
-        // Swap this canvas live on screen immediately as soon as it passes sandbox validation!
         if (onSlotReady) onSlotReady(slotIdx, evolvedShader);
         if (onSlotState) onSlotState(slotIdx, { evolving: false });
-      }
-    }
+      });
 
-    /**
-     * Repairs a shader that failed 1st-pass WebGL compilation (up to MAX_SANDBOX_RETRIES = 5 retries),
-     * automatically waiting out HTTP 429 rate-limit windows without wasting repair attempts.
-     */
-    async _repairBrokenShaderLoop(params) {
-      const {
-        nextGen,
-        slotIdx,
-        slotTag,
-        operator,
-        initialPrompt,
-        brokenCode,
-        initialError,
-        fallbackCandidate,
-        genRecord,
-        onSlotState
-      } = params;
-
-      const messages = [{ role: "user", content: initialPrompt }];
-      const repairAttempts = [];
-      let lastCode = brokenCode;
-      let lastError = initialError;
-
-      for (let retry = 1; retry <= MAX_SANDBOX_RETRIES; retry++) {
-        this.telemetry.totalRetryAttempts++;
-        if (genRecord) genRecord.genStats.totalRetryAttempts++;
-
-        if (onSlotState) {
-          onSlotState(slotIdx, {
-            evolving: true,
-            label: `沙盒自動修復重試 (${retry}/${MAX_SANDBOX_RETRIES})`,
-            sublabel: this._truncateError(lastError, 64)
-          });
-        }
-
-        const repairPrompt = this._buildCompilerRepairPrompt(lastError);
-        repairAttempts.push({
-          retry,
-          compilerError: lastError,
-          repairPrompt
-        });
-
-        messages.push({ role: "assistant", content: lastCode || "// Invalid GLSL" });
-        messages.push({ role: "user", content: repairPrompt });
-
-        try {
-          const rawReply = await this._callLLMWithRateLimitCooldown(
-            messages,
-            (remainSec, totalSec) => {
-              if (onSlotState) {
-                onSlotState(slotIdx, {
-                  evolving: true,
-                  label: `免費額度冷卻等待中 (${remainSec}s)`,
-                  sublabel: `HTTP 429 冷卻 ${remainSec}/${totalSec}s 後繼續重試 ${retry}/${MAX_SANDBOX_RETRIES}`
-                });
-              }
-            }
-          );
-
-          const parsed = this._extractGlslAndTitle(rawReply, operator, nextGen, slotIdx);
-          lastCode = parsed.code;
-
-          const check = this.sandbox.validate(lastCode);
-          if (check.ok) {
-            this.telemetry.retriedSuccess++;
-            this.telemetry.finalSuccess++;
-            if (genRecord) genRecord.genStats.retriedSuccess++;
-            this._pushLog(
-              "RETRY_OK",
-              `[Gen ${nextGen} · ${slotTag}] 第 ${retry}/${MAX_SANDBOX_RETRIES} 次自動重試修復成功 ✓（「${parsed.name}」）`
-            );
-            this._notifyMonitor();
-
-            return {
-              fragmentSource: lastCode,
-              name: parsed.name,
-              subtitle: `${parsed.subtitle} · ${operator}`,
-              usedFallback: false,
-              retriesUsed: retry,
-              initialUserPrompt: initialPrompt,
-              repairAttempts
-            };
-          }
-
-          lastError = check.error || "Unknown WebGL validation error.";
-          this._pushLog(
-            "RETRY_FAIL",
-            `[Gen ${nextGen} · ${slotTag}] 重試 ${retry}/${MAX_SANDBOX_RETRIES} 編譯未通過：${this._truncateError(lastError, 260)}`
-          );
-          this._notifyMonitor();
-        } catch (apiErr) {
-          const msg = apiErr && apiErr.message ? apiErr.message : String(apiErr);
-          this._pushLog(
-            "WARN",
-            `[Gen ${nextGen} · ${slotTag}] 修復期間 API 中斷：${this._truncateError(msg, 320)}`
-          );
-          this._notifyMonitor();
-          break;
-        }
-      }
-
-      this.telemetry.fallbackCount++;
-      if (genRecord) genRecord.genStats.fallbackCount++;
-      this._pushLog(
-        "FALLBACK",
-        `[Gen ${nextGen} · ${slotTag}] 重試未通過，已啟用預驗證安全範本「${fallbackCandidate.name}」防止黑屏`
-      );
-      this._notifyMonitor();
-
-      return {
-        fragmentSource: fallbackCandidate.fragmentSource,
-        name: fallbackCandidate.name,
-        subtitle: `${fallbackCandidate.subtitle} · Safe Fallback`,
-        usedFallback: true,
-        retriesUsed: repairAttempts.length,
-        initialUserPrompt: initialPrompt,
-        repairAttempts
-      };
+      await Promise.allSettled(tasks);
     }
 
     async _generateWithSandboxRetry(params) {
@@ -752,270 +617,155 @@
         onSlotState
       } = params;
 
+      this.telemetry.totalGenerated++;
+      if (genRecord) genRecord.genStats.generated++;
+
       const initialUserPrompt =
         operator === "Mutation"
           ? this._buildMutationPrompt(elites[0], variationIdx)
           : this._buildCrossoverPrompt(elites, variationIdx);
 
-      let rawReply;
-      try {
-        rawReply = await this._callLLMWithRateLimitCooldown(
-          [{ role: "user", content: initialUserPrompt }],
-          (remainSec, totalSec) => {
-            if (onSlotState) {
-              onSlotState(slotIdx, {
-                evolving: true,
-                label: `免費額度冷卻等待中 (${remainSec}s)`,
-                sublabel: `HTTP 429 Rate Limit · 自動倒數 ${remainSec}/${totalSec}s 後繼續`
-              });
-            }
+      const messages = [{ role: "user", content: initialUserPrompt }];
+      const repairAttempts = [];
+      let lastCode = "";
+      let lastError = "";
+      let lastFailureWasGlsl = false;
+
+      // Attempt 0 (Initial Generation) + Retries 1..5 (Up to 5 Automatic Repairs)
+      for (let attempt = 0; attempt <= MAX_SANDBOX_RETRIES; attempt++) {
+        const isRetry = attempt > 0;
+        if (isRetry) {
+          this.telemetry.totalRetryAttempts++;
+          if (genRecord) genRecord.genStats.totalRetryAttempts++;
+
+          if (onSlotState) {
+            onSlotState(slotIdx, {
+              evolving: true,
+              label: lastFailureWasGlsl
+                ? `沙盒自動修復重試 (${attempt}/${MAX_SANDBOX_RETRIES})`
+                : `API 連線重試 (${attempt}/${MAX_SANDBOX_RETRIES})`,
+              sublabel: this._truncateError(lastError, 64)
+            });
           }
-        );
-      } catch (apiErr) {
-        const msg = apiErr && apiErr.message ? apiErr.message : String(apiErr);
-        this._pushLog("FAIL", `[Gen ${nextGen} · ${slotTag}] API 請求失敗 — ${this._truncateError(msg, 340)}`);
-        this.telemetry.fallbackCount++;
-        if (genRecord) genRecord.genStats.fallbackCount++;
-        this._pushLog(
-          "FALLBACK",
-          `[Gen ${nextGen} · ${slotTag}] API 未回傳程式碼，已啟用安全範本「${fallbackCandidate.name}」防止黑屏`
-        );
-        this._notifyMonitor();
 
-        return {
-          fragmentSource: fallbackCandidate.fragmentSource,
-          name: fallbackCandidate.name,
-          subtitle: `${fallbackCandidate.subtitle} · Safe Fallback`,
-          usedFallback: true,
-          fallbackReason: "Safe Fallback（API 限流／連線異常保底）",
-          retriesUsed: 0,
-          initialUserPrompt,
-          repairAttempts: []
-        };
-      }
+          // Only append GLSL compiler repair turns if the previous attempt actually returned GLSL that failed compilation
+          if (lastFailureWasGlsl) {
+            const repairPrompt = this._buildCompilerRepairPrompt(lastError);
+            repairAttempts.push({
+              retry: attempt,
+              compilerError: lastError,
+              repairPrompt
+            });
 
-      // LLM successfully returned candidate shader text -> count in GLSL compilation telemetry
-      this.telemetry.totalGenerated++;
-      if (genRecord) genRecord.genStats.generated++;
+            messages.push({
+              role: "assistant",
+              content: lastCode || "// Invalid GLSL output"
+            });
+            messages.push({
+              role: "user",
+              content: repairPrompt
+            });
+          }
+        }
 
-      const parsed = this._extractGlslAndTitle(rawReply, operator, nextGen, slotIdx);
-      if (onSlotState) {
-        onSlotState(slotIdx, {
-          evolving: true,
-          label: "離屏沙盒編譯驗證中...",
-          sublabel: "Off-Screen WebGL Validation"
-        });
-      }
-
-      const check = this.sandbox.validate(parsed.code);
-      if (check.ok) {
-        this.telemetry.firstTrySuccess++;
-        this.telemetry.finalSuccess++;
-        if (genRecord) genRecord.genStats.firstTrySuccess++;
-        this._pushLog(
-          "PASS",
-          `[Gen ${nextGen} · ${slotTag}] LLM ${operator}「${parsed.name}」初次沙盒編譯通過 ✓`
-        );
-        this._notifyMonitor();
-
-        return {
-          fragmentSource: parsed.code,
-          name: parsed.name,
-          subtitle: `${parsed.subtitle} · ${operator}`,
-          usedFallback: false,
-          retriesUsed: 0,
-          initialUserPrompt,
-          repairAttempts: []
-        };
-      }
-
-      const firstErr = check.error || "Unknown WebGL validation error.";
-      this._pushLog(
-        "FAIL",
-        `[Gen ${nextGen} · ${slotTag}] 初次沙盒編譯未通過：${this._truncateError(firstErr, 260)}`
-      );
-      this._notifyMonitor();
-
-      return this._repairBrokenShaderLoop({
-        nextGen,
-        slotIdx,
-        slotTag,
-        operator,
-        initialPrompt: initialUserPrompt,
-        brokenCode: parsed.code,
-        initialError: firstErr,
-        fallbackCandidate,
-        genRecord,
-        onSlotState
-      });
-    }
-
-    /**
-     * Wraps `_callLLM` with automatic HTTP 429 rate-limit cooldown parsing (`Please retry in XX.Xs`),
-     * waiting out per-minute Free Tier windows automatically instead of failing or burning compile retries.
-     */
-    async _callLLMWithRateLimitCooldown(messages, onCooldownTick) {
-      const maxRateLimitWaits = 2;
-
-      for (let waitRound = 0; waitRound <= maxRateLimitWaits; waitRound++) {
         try {
-          return await this._callLLM(messages);
-        } catch (err) {
-          const is429 = err && err.httpStatus === 429;
-          const msg = (err && err.message) || "";
-          const isDailyExhausted =
-            /(per_day|PerDay|requests_per_day|daily)/i.test(msg) &&
-            !/(per_minute|requests per minute)/i.test(msg);
+          const rawReply = await this._callLLM(messages);
+          const parsed = this._extractGlslAndTitle(rawReply, operator, nextGen, slotIdx);
+          lastCode = parsed.code;
 
-          if (!is429 || isDailyExhausted || waitRound === maxRateLimitWaits) {
-            if (is429 && isDailyExhausted) {
-              this._pushLog(
-                "WARN",
-                "[免費額度提示] 今日免費 API 每日總請求額度 (RPD) 已用盡，請更換新 API Key 或切換至 Demo 離線保險模式。"
-              );
-              this._notifyMonitor();
-            }
-            throw err;
+          if (onSlotState) {
+            onSlotState(slotIdx, {
+              evolving: true,
+              label: isRetry ? `重試 ${attempt}/${MAX_SANDBOX_RETRIES} · 沙盒編譯中...` : "離屏沙盒編譯驗證中...",
+              sublabel: "Off-Screen WebGL Validation"
+            });
           }
 
-          const waitSec = this._extractRetryAfterSeconds(msg);
+          const check = this.sandbox.validate(lastCode);
+          if (check.ok) {
+            if (!isRetry) {
+              this.telemetry.firstTrySuccess++;
+              this.telemetry.finalSuccess++;
+              if (genRecord) genRecord.genStats.firstTrySuccess++;
+              this._pushLog(
+                "PASS",
+                `[Gen ${nextGen} · ${slotTag}] LLM ${operator}「${parsed.name}」初次沙盒編譯通過 ✓`
+              );
+            } else {
+              this.telemetry.retriedSuccess++;
+              this.telemetry.finalSuccess++;
+              if (genRecord) genRecord.genStats.retriedSuccess++;
+              this._pushLog(
+                "RETRY_OK",
+                `[Gen ${nextGen} · ${slotTag}] 第 ${attempt}/${MAX_SANDBOX_RETRIES} 次自動重試修復成功 ✓（「${parsed.name}」）`
+              );
+            }
+            this._notifyMonitor();
+
+            return {
+              fragmentSource: lastCode,
+              name: parsed.name,
+              subtitle: `${parsed.subtitle} · ${operator}`,
+              usedFallback: false,
+              retriesUsed: attempt,
+              initialUserPrompt,
+              repairAttempts
+            };
+          }
+
+          lastFailureWasGlsl = true;
+          lastError = check.error || "Unknown WebGL validation error.";
           this._pushLog(
-            "WARN",
-            `[HTTP 429 自動冷卻] 觸發免費版每分鐘 15 次請求限制，系統自動等待 ${waitSec} 秒額度重置後繼續生成（不計入編譯失敗）...`
+            isRetry ? "RETRY_FAIL" : "FAIL",
+            `[Gen ${nextGen} · ${slotTag}] ${isRetry ? `重試 ${attempt}/${MAX_SANDBOX_RETRIES}` : "初次沙盒編譯"}未通過：${this._truncateError(lastError, 260)}`
+          );
+          this._notifyMonitor();
+        } catch (apiErr) {
+          lastFailureWasGlsl = false;
+          lastError = apiErr && apiErr.message ? apiErr.message : String(apiErr);
+          const httpCode = apiErr && apiErr.httpStatus ? apiErr.httpStatus : null;
+
+          this._pushLog(
+            isRetry ? "RETRY_FAIL" : "FAIL",
+            `[Gen ${nextGen} · ${slotTag}] ${isRetry ? `API 重試 ${attempt}/${MAX_SANDBOX_RETRIES}` : "API 請求失敗"} — ${this._truncateError(lastError, 340)}`
           );
           this._notifyMonitor();
 
-          for (let rem = waitSec; rem > 0; rem--) {
-            if (typeof onCooldownTick === "function") {
-              onCooldownTick(rem, waitSec);
-            }
-            await this._sleep(1000);
+          // Fatal client/config HTTP errors (400, 401, 403, unresolved 404) won't succeed by repeating the exact same bad key/model
+          if (httpCode === 400 || httpCode === 401 || httpCode === 403 || httpCode === 404) {
+            this._pushLog(
+              "WARN",
+              `[Gen ${nextGen} · ${slotTag}] 偵測到 HTTP ${httpCode} 設定／權限／端點錯誤，停止無效重試並請檢查 API 設定（模型或金鑰）。`
+            );
+            this._notifyMonitor();
+            break;
+          }
+
+          // Transient rate-limit (429) or server overload (5xx): wait backoff before next attempt
+          if (attempt < MAX_SANDBOX_RETRIES) {
+            await this._sleep((attempt + 1) * 1200);
           }
         }
       }
 
-      return this._callLLM(messages);
-    }
+      // Retries exhausted or non-retryable HTTP error -> Engage Verified Safe Evolution Template Fallback (Zero Black Screen)
+      this.telemetry.fallbackCount++;
+      if (genRecord) genRecord.genStats.fallbackCount++;
+      this._pushLog(
+        "FALLBACK",
+        `[Gen ${nextGen} · ${slotTag}] 未取得有效編譯結果，已啟用預驗證安全範本「${fallbackCandidate.name}」防止黑屏`
+      );
+      this._notifyMonitor();
 
-    _extractRetryAfterSeconds(errorMessage) {
-      const text = String(errorMessage || "");
-      const m = text.match(/retry in\s+([0-9]+(?:\.[0-9]+)?)\s*s/i);
-      if (m && m[1]) {
-        const parsed = parseFloat(m[1]);
-        if (Number.isFinite(parsed) && parsed > 0) {
-          return Math.min(68, Math.max(5, Math.ceil(parsed) + 2));
-        }
-      }
-      return 24;
-    }
-
-    /**
-     * Builds a single combined prompt requesting `count` distinct evolved WebGL 1.0 shaders at once,
-     * cutting Free Tier API request count by up to 80% (1 request per Evolve click instead of 5).
-     */
-    _buildBatchEvolutionPrompt(operator, elites, count) {
-      const angles = operator === "Mutation" ? MUTATION_VARIATION_ANGLES : CROSSOVER_VARIATION_ANGLES;
-      const slotDirectives = [];
-      for (let i = 0; i < count; i++) {
-        slotDirectives.push(`- ===SHADER_${i + 1}===: ${angles[i % angles.length]}`);
-      }
-
-      const parentSection =
-        operator === "Mutation"
-          ? [
-              `PARENT SHADER (${elites[0].slotLabel} ${elites[0].name} - ${elites[0].subtitle}):`,
-              elites[0].fragmentSource.trim()
-            ].join("\n")
-          : elites
-              .map((p, idx) =>
-                [
-                  `// --- PARENT ${idx + 1} (${p.slotLabel} ${p.name} - ${p.subtitle}) ---`,
-                  p.fragmentSource.trim()
-                ].join("\n")
-              )
-              .join("\n\n");
-
-      const delimiterExample = [];
-      for (let i = 0; i < count; i++) {
-        delimiterExample.push(
-          `===SHADER_${i + 1}===\n// NAME: 創意名稱${i + 1} | English Title ${i + 1}\nprecision mediump float;\nuniform float iTime;\nuniform vec2 iResolution;\nuniform float u_audio;\nvoid main() {\n  // complete distinct WebGL 1.0 shader ${i + 1}...\n  gl_FragColor = vec4(col, 1.0);\n}`
-        );
-      }
-
-      return [
-        operator === "Mutation"
-          ? `TASK: Generate ${count} DISTINCT Evolutionary MUTATION offspring (Section 4.2 Single-Parent Evolution) from the parent shader below in ONE single response.`
-          : `TASK: Generate ${count} DISTINCT Evolutionary CROSSOVER hybrid offspring (Section 4.2 Multi-Parent Evolution) fusing the ${elites.length} parent shaders below in ONE single response.`,
-        "",
-        "VARIATION DIRECTIVES FOR EACH OFFSPRING:",
-        slotDirectives.join("\n"),
-        "",
-        parentSection,
-        "",
-        `STRICT BATCH OUTPUT FORMAT (Output ALL ${count} complete, self-contained raw WebGL 1.0 GLSL ES 1.00 shaders separated by exact ===SHADER_N=== markers, NO markdown \`\`\` fences, NO prose, NO Shadertoy mainImage):`,
-        delimiterExample.join("\n")
-      ].join("\n");
-    }
-
-    /**
-     * Splits a multi-shader batch response into individual shader chunks.
-     */
-    _splitBatchShaders(rawBatchText, expectedCount) {
-      const normalized = String(rawBatchText || "").replace(/\r\n/g, "\n");
-
-      // Strategy 1: Explicit ===SHADER_1=== ... ===SHADER_N=== markers
-      const markerRegex = /={3,}\s*SHADER[_\s-]*\d+\s*={3,}/gi;
-      if (markerRegex.test(normalized)) {
-        const parts = normalized
-          .split(/={3,}\s*SHADER[_\s-]*\d+\s*={3,}/i)
-          .map((s) => s.trim())
-          .filter((s) => /void\s+main\s*\(|gl_FragColor/.test(s));
-        if (parts.length > 0) {
-          return parts.slice(0, expectedCount);
-        }
-      }
-
-      // Strategy 2: Multiple fenced ```...``` blocks each containing a full shader
-      const fenced = [];
-      const fenceRe = /```[^\n`]*\n([\s\S]*?)```/g;
-      let fm;
-      while ((fm = fenceRe.exec(normalized)) !== null) {
-        if (fm[1] && /void\s+main\s*\(/.test(fm[1])) {
-          fenced.push(fm[1].trim());
-        }
-      }
-      if (fenced.length > 0) {
-        return fenced.slice(0, expectedCount);
-      }
-
-      // Strategy 3: Split at each `// NAME:` comment header
-      const nameIndices = [];
-      const nameRe = /\/\/\s*NAME\s*:/gi;
-      let nm;
-      while ((nm = nameRe.exec(normalized)) !== null) {
-        nameIndices.push(nm.index);
-      }
-      if (nameIndices.length >= 2) {
-        const chunks = [];
-        for (let i = 0; i < nameIndices.length; i++) {
-          const slice = normalized.slice(
-            nameIndices[i],
-            i + 1 < nameIndices.length ? nameIndices[i + 1] : normalized.length
-          );
-          if (/void\s+main\s*\(/.test(slice)) {
-            chunks.push(slice.trim());
-          }
-        }
-        if (chunks.length > 0) {
-          return chunks.slice(0, expectedCount);
-        }
-      }
-
-      // Fallback: if only 1 shader was emitted, return it as element 0
-      if (/void\s+main\s*\(/.test(normalized)) {
-        return [normalized];
-      }
-      return [];
+      return {
+        fragmentSource: fallbackCandidate.fragmentSource,
+        name: fallbackCandidate.name,
+        subtitle: `${fallbackCandidate.subtitle} · Safe Fallback`,
+        usedFallback: true,
+        retriesUsed: repairAttempts.length,
+        initialUserPrompt,
+        repairAttempts
+      };
     }
 
     /* =======================================================================
@@ -1172,27 +922,25 @@
           const methods = m && m.supportedGenerationMethods;
           if (!Array.isArray(methods) || !methods.includes("generateContent")) return false;
           const id = String(m.name || "").replace(/^models\//i, "").toLowerCase();
-          if (!id.startsWith("gemini") && !id.startsWith("gemma-3-27b")) return false;
+          if (!id.startsWith("gemini")) return false;
           // Exclude non-shader/specialized modalities
-          if (/(embedding|imagen|veo|tts|audio|vision|robotics|aqa|computer-use|learnlm|thinking)/.test(id)) {
+          if (/(embedding|imagen|veo|tts|audio|vision|robotics|aqa|computer-use|learnlm)/.test(id)) {
             return false;
           }
           return true;
         })
         .map((m) => String(m.name || "").replace(/^models\//i, ""));
 
-      // Score models across diverse serving pools (Flash -> Flash-Lite -> 2.5/2.0 Flash -> Pro -> Gemma 27B backup)
+      // Score models so fast current Flash models come first
       const scoreModel = (id) => {
         const lower = id.toLowerCase();
         if (lower === "gemini-flash-latest") return 1000;
-        if (lower === "gemini-2.5-flash") return 960;
-        if (lower.includes("gemini-3") && lower.includes("flash") && !lower.includes("lite")) return 940;
-        if (lower === "gemini-2.5-flash-lite") return 910;
-        if (lower === "gemini-flash-lite-latest") return 890;
-        if (lower.includes("flash") && !lower.includes("8b")) return 830;
+        if (lower.includes("gemini-3") && lower.includes("flash") && !lower.includes("lite")) return 950;
+        if (lower.includes("flash") && lower.includes("latest")) return 900;
+        if (lower.includes("gemini-2.5-flash") && !lower.includes("lite")) return 850;
+        if (lower.includes("flash") && !lower.includes("lite") && !lower.includes("8b")) return 800;
         if (lower === "gemini-pro-latest") return 760;
         if (lower.includes("pro")) return 700;
-        if (lower.startsWith("gemma-3-27b")) return 400;
         return 500;
       };
 
@@ -1223,137 +971,67 @@
 
       if (provider === "gemini") {
         const key = ((override && override.apiKey) || this.config.geminiApiKey || "").trim();
-        const requestedModel = this._normalizeGeminiModel((override && override.model) || this.config.geminiModel);
+        let model = this._normalizeGeminiModel((override && override.model) || this.config.geminiModel);
         if (!key) {
           throw new Error("請先輸入 Gemini API Key 再進行連線測試。");
         }
 
         if (onProgress) onProgress("步驟 1/2：正在查詢 Gemini v1beta/models 可用模型清單...");
         const discovery = await this.discoverGeminiModels(key);
-
-        // Build diverse multi-model failover queue (requested model first, then up to 5 alternative serving pools)
-        const candidateQueue = [];
-        if (!discovery.models.length || discovery.models.includes(requestedModel)) {
-          candidateQueue.push(requestedModel);
+        let autoSwitchedFrom = null;
+        if (discovery.models.length > 0 && !discovery.models.includes(model)) {
+          autoSwitchedFrom = model;
+          model = discovery.bestModel;
         }
-        discovery.models.forEach((m) => {
-          if (!candidateQueue.includes(m)) candidateQueue.push(m);
-        });
-        const modelsToTry = candidateQueue.slice(0, 6);
 
         if (override && typeof override.onModelsDiscovered === "function") {
-          override.onModelsDiscovered(discovery.models.slice(0, 15), modelsToTry[0]);
+          override.onModelsDiscovered(discovery.models.slice(0, 15), model);
         }
 
-        let lastErr = null;
-        let lastRateLimitWaitSec = null;
-        let rateLimitedModel = null;
-
-        for (let idx = 0; idx < modelsToTry.length; idx++) {
-          const candidateModel = modelsToTry[idx];
-          if (onProgress) {
-            if (idx === 0) {
-              onProgress(`步驟 2/2：金鑰有效（偵測到 ${discovery.models.length} 個模型），正在實測「${candidateModel}」...`);
-            } else {
-              onProgress(`自動備援切換 (${idx + 1}/${modelsToTry.length})：前一模型尖峰擁塞，正在改測「${candidateModel}」...`);
-            }
-          }
-
-          const pingUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidateModel)}:generateContent`;
-          let pingResp;
-          try {
-            pingResp = await this._fetchWithTimeout(
-              pingUrl,
-              {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  "x-goog-api-key": key
-                },
-                body: JSON.stringify({
-                  contents: [{ role: "user", parts: [{ text: "OK" }] }],
-                  generationConfig: { maxOutputTokens: 64 }
-                })
-              },
-              18000
-            );
-          } catch (timeoutOrNetErr) {
-            lastErr = timeoutOrNetErr;
-            this._pushLog(
-              "WARN",
-              `[測試備援] 模型「${candidateModel}」回應逾時，自動改測下一顆可用模型...`
-            );
-            this._notifyMonitor();
-            continue;
-          }
-
-          if (pingResp.ok) {
-            const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(1);
-            const autoSwitchedFrom = candidateModel !== requestedModel ? requestedModel : null;
-            if (autoSwitchedFrom) {
-              this.saveConfig({ geminiModel: candidateModel });
-            }
-            const note = autoSwitchedFrom
-              ? `（原模型 ${autoSwitchedFrom} 尖峰擁塞或不可用，已自動切換並儲存為順暢模型 ${candidateModel}）`
-              : "";
-            this._pushLog("PASS", `[API 測試成功] Gemini HTTP 200（${elapsedSec}s），使用模型：${candidateModel}${note}`);
-            this._notifyMonitor();
-
-            return {
-              ok: true,
-              provider: "gemini",
-              resolvedModel: candidateModel,
-              autoSwitchedFrom,
-              elapsedSec,
-              availableModels: discovery.models.slice(0, 12)
-            };
-          }
-
-          const err = await this._parseHttpError(pingResp, "Gemini API", `models/${candidateModel}:generateContent`);
-          lastErr = err;
-
-          if (pingResp.status === 429 && /per_minute|requests per minute/i.test(err.message)) {
-            lastRateLimitWaitSec = this._extractRetryAfterSeconds(err.message);
-            rateLimitedModel = candidateModel;
-          }
-
-          // On 503 (High Demand), 502, 504, 404, or 429, immediately hop to the next model pool!
-          if ([404, 429, 500, 502, 503, 504].includes(pingResp.status) && idx + 1 < modelsToTry.length) {
-            this._pushLog(
-              "WARN",
-              `[自動繞道] 模型「${candidateModel}」回傳 HTTP ${pingResp.status}（伺服器擁塞或限流），自動切換測試「${modelsToTry[idx + 1]}」...`
-            );
-            this._notifyMonitor();
-            continue;
-          }
-
-          // Non-recoverable auth/permission errors (400/401/403) stop immediately
-          if ([400, 401, 403].includes(pingResp.status)) {
-            break;
-          }
+        if (onProgress) {
+          onProgress(`步驟 2/2：金鑰有效（偵測到 ${discovery.models.length} 個模型），正在實測「${model}」生成回應（免費層約需 3~20 秒）...`);
         }
 
-        // If all tested models were only in temporary 60s RPM cooldown, key is still valid
-        if (lastRateLimitWaitSec !== null && rateLimitedModel) {
-          this._pushLog(
-            "WARN",
-            `[API 金鑰有效 · 額度冷卻中] 模型「${rateLimitedModel}」驗證存在，免費版每分鐘額度約 ${lastRateLimitWaitSec} 秒後恢復。`
-          );
+        // Send minimal ping with 35s timeout (accommodates Free Tier queue & thinking models)
+        const pingUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+        const pingResp = await this._fetchWithTimeout(
+          pingUrl,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-goog-api-key": key
+            },
+            body: JSON.stringify({
+              contents: [{ role: "user", parts: [{ text: "OK" }] }],
+              generationConfig: { maxOutputTokens: 64 }
+            })
+          },
+          35000
+        );
+
+        if (!pingResp.ok) {
+          const err = await this._parseHttpError(pingResp, "Gemini API", `models/${model}:generateContent`);
+          this._pushLog("FAIL", `[API 測試失敗] ${err.message}`);
           this._notifyMonitor();
-          return {
-            ok: true,
-            provider: "gemini",
-            resolvedModel: rateLimitedModel,
-            autoSwitchedFrom: null,
-            rateLimitedCooldownSec: lastRateLimitWaitSec,
-            availableModels: discovery.models.slice(0, 12)
-          };
+          throw err;
         }
 
-        const finalErr = lastErr || new Error("所有可用 Gemini 模型目前均處於 Google 伺服器尖峰擁塞 (HTTP 503)，請稍候再試。");
-        this._pushLog("FAIL", `[API 測試失敗] ${finalErr.message}`);
+        const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(1);
+        const note = autoSwitchedFrom
+          ? `（原模型 ${autoSwitchedFrom} 不支援此金鑰，已自動切換為 ${model}）`
+          : "";
+        this._pushLog("PASS", `[API 測試成功] Gemini HTTP 200（${elapsedSec}s），使用模型：${model}${note}`);
         this._notifyMonitor();
-        throw finalErr;
+
+        return {
+          ok: true,
+          provider: "gemini",
+          resolvedModel: model,
+          autoSwitchedFrom,
+          elapsedSec,
+          availableModels: discovery.models.slice(0, 12)
+        };
       }
 
       // OpenAI / Compatible test
@@ -1404,21 +1082,18 @@
 
     async _callLLM(messages) {
       if (this.config.provider === "gemini") {
-        return this._callGemini(messages, new Set());
+        return this._callGemini(messages, false);
       }
       return this._callOpenAI(messages);
     }
 
-    async _callGemini(messages, triedModelsSet) {
+    async _callGemini(messages, alreadyRetriedModelDiscovery) {
       const apiKey = this.config.geminiApiKey;
       if (!apiKey) {
         throw new Error("尚未設定 Gemini API Key，請開啟右上角齒輪設定填入或切換至 Demo 離線模式。");
       }
 
-      const triedModels = triedModelsSet instanceof Set ? triedModelsSet : new Set();
       const model = this._normalizeGeminiModel(this.config.geminiModel || DEFAULT_GEMINI_MODEL);
-      triedModels.add(model);
-
       const endpointTag = `models/${model}:generateContent`;
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
@@ -1426,31 +1101,6 @@
         role: m.role === "assistant" ? "model" : "user",
         parts: [{ text: m.content }]
       }));
-
-      // Note: Gemma models on v1beta do not accept `systemInstruction` field — prepend system prompt into first user turn if Gemma backup is used
-      const isGemmaBackup = model.toLowerCase().startsWith("gemma");
-      const requestBody = isGemmaBackup
-        ? {
-            contents: contents.map((c, idx) =>
-              idx === 0 && c.role === "user"
-                ? { role: "user", parts: [{ text: `${SYSTEM_PROMPT}\n\n${c.parts[0].text}` }] }
-                : c
-            ),
-            generationConfig: {
-              temperature: 0.8,
-              maxOutputTokens: 8192
-            }
-          }
-        : {
-            systemInstruction: {
-              parts: [{ text: SYSTEM_PROMPT }]
-            },
-            contents,
-            generationConfig: {
-              temperature: 0.8,
-              maxOutputTokens: 8192
-            }
-          };
 
       let resp;
       try {
@@ -1462,9 +1112,18 @@
               "Content-Type": "application/json",
               "x-goog-api-key": apiKey
             },
-            body: JSON.stringify(requestBody)
+            body: JSON.stringify({
+              systemInstruction: {
+                parts: [{ text: SYSTEM_PROMPT }]
+              },
+              contents,
+              generationConfig: {
+                temperature: 0.8,
+                maxOutputTokens: 8192
+              }
+            })
           },
-          45000
+          60000
         );
       } catch (netErr) {
         throw new Error(`Gemini 網路連線失敗 (${endpointTag}): ${netErr && netErr.message ? netErr.message : String(netErr)}`);
@@ -1473,31 +1132,29 @@
       if (!resp.ok) {
         const httpErr = await this._parseHttpError(resp, "Gemini API", endpointTag);
 
-        // Automatic Multi-Model Failover on 503 (High Demand), 502/504, 404, or per-model 429 (try up to 5 distinct serving pools!)
-        if ([404, 429, 500, 502, 503, 504].includes(resp.status) && triedModels.size < 5) {
+        // Automatic 404 Self-Recovery: query v1beta/models to switch away from retired/unsupported model names
+        if (resp.status === 404 && !alreadyRetriedModelDiscovery) {
+          this._pushLog(
+            "WARN",
+            `[模型自動偵測] ${httpErr.message} ➔ 正在查詢 v1beta/models 自動切換可用模型...`
+          );
+          this._notifyMonitor();
+
           try {
             const discovery = await this._discoverBestGeminiModelDedup(apiKey);
-            const nextModel = (discovery.models || []).find((m) => !triedModels.has(m));
-            if (nextModel) {
-              const reasonLabel =
-                resp.status === 503
-                  ? "Google 伺服器尖峰擁塞 (HTTP 503)"
-                  : resp.status === 429
-                    ? "單一模型免費額度達上限 (HTTP 429)"
-                    : `HTTP ${resp.status}`;
-
-              this.saveConfig({ geminiModel: nextModel });
+            if (discovery.bestModel && discovery.bestModel !== model) {
+              this.saveConfig({ geminiModel: discovery.bestModel });
               this._pushLog(
-                "WARN",
-                `[自動備援切換] 模型「${model}」遭遇 ${reasonLabel} ➔ 已自動切換至順暢模型「${nextModel}」接手生成 ✓`
+                "INFO",
+                `[模型自動切換] 已將 Gemini 模型由「${model}」自動更新為可用模型「${discovery.bestModel}」並重試請求 ✓`
               );
               this._notifyMonitor();
-              return this._callGemini(messages, triedModels);
+              return this._callGemini(messages, true);
             }
           } catch (discErr) {
             this._pushLog(
               "FAIL",
-              `[備援模型清單查詢失敗] ${discErr && discErr.message ? discErr.message : String(discErr)}`
+              `[模型清單查詢失敗] ${discErr && discErr.message ? discErr.message : String(discErr)}`
             );
             this._notifyMonitor();
           }

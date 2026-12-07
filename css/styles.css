@@ -957,14 +957,12 @@ input {
   flex-direction: column;
   background: var(--bg-sidebar);
   border-left: 1px solid var(--border-subtle);
-  overflow-x: hidden;
-  overflow-y: auto;
+  overflow: hidden;
   transition: width 0.24s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.24s ease;
 }
 
 .monitor-sidebar.is-collapsed {
   width: 0;
-  overflow: hidden;
   border-left-color: transparent;
 }
 
@@ -972,7 +970,7 @@ input {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 14px;
+  padding: 12px 14px;
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
   min-width: 325px;
@@ -993,16 +991,15 @@ input {
 }
 
 .sidebar-title-group h2 {
-  font-size: 0.84rem;
+  font-size: 0.86rem;
   font-weight: 700;
   letter-spacing: 0.02em;
 }
 
 .monitor-section {
-  padding: 10px 14px;
+  padding: 12px 14px;
   border-bottom: 1px solid var(--border-subtle);
   min-width: 325px;
-  flex-shrink: 0;
 }
 
 .status-card-row {
@@ -1182,8 +1179,8 @@ input {
 
 /* Retry Log List */
 .log-section {
-  flex: 1 0 180px;
-  min-height: 180px;
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   border-bottom: none;
@@ -1214,7 +1211,7 @@ input {
 
 .retry-log-list {
   flex: 1;
-  min-height: 135px;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
