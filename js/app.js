@@ -938,7 +938,7 @@
           ? `（原模型 ${res.autoSwitchedFrom} 不適用，已自動改選 ${res.resolvedModel}）`
           : "";
         if (res.rateLimitedCooldownSec) {
-          dom.apiTestFeedback.textContent = `✓ 金鑰與模型「${res.resolvedModel}」皆正常可用！剛剛觸發免費版 15 次/分上限，約 ${res.rateLimitedCooldownSec} 秒後即自動恢復（已啟用批次合併省額度模式）。`;
+          dom.apiTestFeedback.textContent = `✓ 金鑰與模型「${res.resolvedModel}」皆正常可用！剛剛觸發免費版 15 次/分上限，約 ${res.rateLimitedCooldownSec} 秒後即自動恢復（已啟用逐格獨立生成與自動冷卻保護）。`;
         } else {
           const listPreview =
             Array.isArray(res.availableModels) && res.availableModels.length > 0

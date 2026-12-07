@@ -507,7 +507,9 @@
     }
 
     /* =======================================================================
-       Mode A: Live LLM Semantic Evolution (Single-Request Batch + 429 Cooldown)
+       Mode A: Live LLM Semantic Evolution (1 Dedicated Focused API Call per Canvas)
+       Paced sequentially with automatic HTTP 429 cooldown so each canvas receives
+       full LLM creative focus, updates live one-by-one, and avoids Free Tier bursts.
        ======================================================================= */
     async _runLiveApiEvolution(ctx) {
       const {
@@ -532,8 +534,50 @@
         });
       });
 
-      const finalizeSlot = (slotIdx, outcome) => {
+      // Mark all pending target slots as queued so user sees clear progress
+      targetIndices.forEach((slotIdx, orderIdx) => {
+        if (onSlotState) {
+          onSlotState(slotIdx, {
+            evolving: true,
+            label: orderIdx === 0 ? `LLM ${operator} 生成中...` : `排隊等候演化 (${orderIdx + 1}/${targetIndices.length})`,
+            sublabel: orderIdx === 0 ? "Dedicated Single-Shader Call" : "依序獨立生成以確保最高畫質與額度穩定"
+          });
+        }
+      });
+
+      // Process each unselected canvas with its own dedicated single-shader API call
+      // (Gemini: gentle sequential pacing; OpenAI: fast sequential/short gap)
+      const paceMs = this.config.provider === "gemini" ? 1200 : 250;
+
+      for (let orderIdx = 0; orderIdx < targetIndices.length; orderIdx++) {
+        const slotIdx = targetIndices[orderIdx];
         const slotTag = population[slotIdx].slotLabel;
+        const fallbackCandidate = offlinePool[orderIdx];
+
+        if (orderIdx > 0) {
+          await this._sleep(paceMs);
+        }
+
+        if (onSlotState) {
+          onSlotState(slotIdx, {
+            evolving: true,
+            label: `LLM ${operator} 生成中 (${orderIdx + 1}/${targetIndices.length})`,
+            sublabel: "Dedicated Single-Shader Call · Generating GLSL"
+          });
+        }
+
+        const outcome = await this._generateWithSandboxRetry({
+          nextGen,
+          slotIdx,
+          slotTag,
+          variationIdx: orderIdx,
+          operator,
+          elites,
+          fallbackCandidate,
+          genRecord,
+          onSlotState
+        });
+
         const evolvedShader = {
           id: `gen${nextGen}-0${slotIdx + 1}`,
           slotLabel: slotTag,
@@ -558,7 +602,7 @@
           slotIdx,
           slotLabel: slotTag,
           shaderName: evolvedShader.name,
-          promptNote: outcome.promptNote || "Live API 實際送出之 Prompt",
+          promptNote: "Live API 獨立畫布生成 Prompt",
           userPrompt: outcome.initialUserPrompt,
           repairAttempts: outcome.repairAttempts || []
         });
@@ -569,184 +613,9 @@
           retriesUsed: outcome.retriesUsed || 0
         });
 
+        // Swap this canvas live on screen immediately as soon as it passes sandbox validation!
         if (onSlotReady) onSlotReady(slotIdx, evolvedShader);
         if (onSlotState) onSlotState(slotIdx, { evolving: false });
-      };
-
-      // Case 1: Only 1 canvas slot needs evolution -> Single-slot request
-      if (targetIndices.length === 1) {
-        const slotIdx = targetIndices[0];
-        if (onSlotState) {
-          onSlotState(slotIdx, {
-            evolving: true,
-            label: `LLM ${operator} 生成中...`,
-            sublabel: "Single-Slot Generation"
-          });
-        }
-        const outcome = await this._generateWithSandboxRetry({
-          nextGen,
-          slotIdx,
-          slotTag: population[slotIdx].slotLabel,
-          variationIdx: 0,
-          operator,
-          elites,
-          fallbackCandidate: offlinePool[0],
-          genRecord,
-          onSlotState
-        });
-        finalizeSlot(slotIdx, outcome);
-        return;
-      }
-
-      // Case 2: Multiple slots (2..5) -> ONE Single Batch API Call (saves up to 80% Free Tier RPM quota!)
-      targetIndices.forEach((slotIdx, orderIdx) => {
-        if (onSlotState) {
-          onSlotState(slotIdx, {
-            evolving: true,
-            label: `LLM 批次 ${operator} 生成中...`,
-            sublabel: `Batch Request (1 API Call for ${targetIndices.length} Slots) · #${orderIdx + 1}`
-          });
-        }
-      });
-
-      const batchPrompt = this._buildBatchEvolutionPrompt(operator, elites, targetIndices.length);
-      let rawBatchReply = null;
-      let batchApiError = null;
-
-      try {
-        rawBatchReply = await this._callLLMWithRateLimitCooldown(
-          [{ role: "user", content: batchPrompt }],
-          (remainSec, totalSec) => {
-            targetIndices.forEach((slotIdx) => {
-              if (onSlotState) {
-                onSlotState(slotIdx, {
-                  evolving: true,
-                  label: `免費額度冷卻等待中 (${remainSec}s)`,
-                  sublabel: `HTTP 429 Rate Limit · 自動倒數 ${remainSec}/${totalSec}s 後繼續`
-                });
-              }
-            });
-          }
-        );
-      } catch (err) {
-        batchApiError = err;
-      }
-
-      // If batch request failed with fatal HTTP/quota error before returning any GLSL, apply clean fallback
-      if (!rawBatchReply) {
-        const errMsg = batchApiError && batchApiError.message ? batchApiError.message : String(batchApiError);
-        this._pushLog("FAIL", `[Gen ${nextGen} · 批次請求失敗] ${this._truncateError(errMsg, 340)}`);
-        this._notifyMonitor();
-
-        targetIndices.forEach((slotIdx, orderIdx) => {
-          const fallbackCandidate = offlinePool[orderIdx];
-          this.telemetry.fallbackCount++;
-          genRecord.genStats.fallbackCount++;
-          finalizeSlot(slotIdx, {
-            fragmentSource: fallbackCandidate.fragmentSource,
-            name: fallbackCandidate.name,
-            subtitle: `${fallbackCandidate.subtitle} · Safe Fallback`,
-            usedFallback: true,
-            fallbackReason: "Safe Fallback（API 限流／連線異常保底）",
-            retriesUsed: 0,
-            promptNote: "Live API 批次生成 Prompt（API 未回傳內容）",
-            initialUserPrompt: batchPrompt,
-            repairAttempts: []
-          });
-        });
-        return;
-      }
-
-      // Split batch reply into per-slot chunks
-      const chunks = this._splitBatchShaders(rawBatchReply, targetIndices.length);
-
-      // Validate and (if needed) sequentially repair individual slots to stay friendly to Free Tier RPM
-      for (let orderIdx = 0; orderIdx < targetIndices.length; orderIdx++) {
-        const slotIdx = targetIndices[orderIdx];
-        const slotTag = population[slotIdx].slotLabel;
-        const fallbackCandidate = offlinePool[orderIdx];
-        const chunk = chunks[orderIdx];
-
-        if (!chunk) {
-          // LLM returned fewer chunks than requested -> generate this individual slot cleanly
-          const singleOutcome = await this._generateWithSandboxRetry({
-            nextGen,
-            slotIdx,
-            slotTag,
-            variationIdx: orderIdx,
-            operator,
-            elites,
-            fallbackCandidate,
-            genRecord,
-            onSlotState
-          });
-          finalizeSlot(slotIdx, singleOutcome);
-          continue;
-        }
-
-        // We received actual GLSL candidate code for this slot -> count toward compilation benchmark
-        this.telemetry.totalGenerated++;
-        genRecord.genStats.generated++;
-
-        const parsed = this._extractGlslAndTitle(chunk, operator, nextGen, slotIdx);
-        if (onSlotState) {
-          onSlotState(slotIdx, {
-            evolving: true,
-            label: "離屏沙盒編譯驗證中...",
-            sublabel: "Off-Screen WebGL Validation"
-          });
-        }
-
-        const check = this.sandbox.validate(parsed.code);
-        if (check.ok) {
-          this.telemetry.firstTrySuccess++;
-          this.telemetry.finalSuccess++;
-          genRecord.genStats.firstTrySuccess++;
-          this._pushLog(
-            "PASS",
-            `[Gen ${nextGen} · ${slotTag}] 批次 ${operator}「${parsed.name}」初次沙盒編譯通過 ✓`
-          );
-          this._notifyMonitor();
-
-          finalizeSlot(slotIdx, {
-            fragmentSource: parsed.code,
-            name: parsed.name,
-            subtitle: `${parsed.subtitle} · ${operator}`,
-            usedFallback: false,
-            retriesUsed: 0,
-            promptNote: `Live API 批次生成 Prompt (Slot ${orderIdx + 1}/${targetIndices.length})`,
-            initialUserPrompt: batchPrompt,
-            repairAttempts: []
-          });
-        } else {
-          // First-pass compilation failed -> run targeted 1-shader repair loop (up to 5 retries)
-          const firstErr = check.error || "Unknown WebGL validation error.";
-          this._pushLog(
-            "FAIL",
-            `[Gen ${nextGen} · ${slotTag}] 批次初次編譯未通過：${this._truncateError(firstErr, 260)}`
-          );
-          this._notifyMonitor();
-
-          const singleSlotPrompt =
-            operator === "Mutation"
-              ? this._buildMutationPrompt(elites[0], orderIdx)
-              : this._buildCrossoverPrompt(elites, orderIdx);
-
-          const repairedOutcome = await this._repairBrokenShaderLoop({
-            nextGen,
-            slotIdx,
-            slotTag,
-            operator,
-            initialPrompt: singleSlotPrompt,
-            brokenCode: parsed.code,
-            initialError: firstErr,
-            fallbackCandidate,
-            genRecord,
-            onSlotState
-          });
-
-          finalizeSlot(slotIdx, repairedOutcome);
-        }
       }
     }
 
