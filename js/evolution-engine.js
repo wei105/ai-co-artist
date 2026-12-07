@@ -507,7 +507,7 @@
     }
 
     /* =======================================================================
-       Mode A: Live LLM Semantic Evolution + Up to 5x Sandbox Repair Loop
+       Mode A: Live LLM Semantic Evolution (Single-Request Batch + 429 Cooldown)
        ======================================================================= */
     async _runLiveApiEvolution(ctx) {
       const {
@@ -524,44 +524,16 @@
       } = ctx;
       const parentIds = elites.map((p) => p.id);
 
-      const tasks = targetIndices.map(async (slotIdx, orderIdx) => {
+      // Merge parent tags for lineage continuity
+      const combinedTags = [];
+      elites.forEach((p) => {
+        window.AICoArtist.getShaderTags(p).forEach((t) => {
+          if (!combinedTags.includes(t)) combinedTags.push(t);
+        });
+      });
+
+      const finalizeSlot = (slotIdx, outcome) => {
         const slotTag = population[slotIdx].slotLabel;
-        const fallbackCandidate = offlinePool[orderIdx];
-
-        if (onSlotState) {
-          onSlotState(slotIdx, {
-            evolving: true,
-            label: `LLM ${operator} 生成中...`,
-            sublabel: "Attempt 1 · Generating GLSL"
-          });
-        }
-
-        // Gentle stagger (900ms) for Gemini Free Tier RPM friendliness; 180ms for OpenAI
-        const staggerMs = this.config.provider === "gemini" ? 900 : 180;
-        if (orderIdx > 0) {
-          await this._sleep(orderIdx * staggerMs);
-        }
-
-        const outcome = await this._generateWithSandboxRetry({
-          nextGen,
-          slotIdx,
-          slotTag,
-          variationIdx: orderIdx,
-          operator,
-          elites,
-          fallbackCandidate,
-          genRecord,
-          onSlotState
-        });
-
-        // Merge parent tags for lineage continuity
-        const combinedTags = [];
-        elites.forEach((p) => {
-          window.AICoArtist.getShaderTags(p).forEach((t) => {
-            if (!combinedTags.includes(t)) combinedTags.push(t);
-          });
-        });
-
         const evolvedShader = {
           id: `gen${nextGen}-0${slotIdx + 1}`,
           slotLabel: slotTag,
@@ -577,7 +549,7 @@
 
         let statusText = "Evolved · 初次編譯通過 ✓";
         if (outcome.usedFallback) {
-          statusText = `Safe Fallback（重試 ${MAX_SANDBOX_RETRIES} 次後保底）`;
+          statusText = outcome.fallbackReason || `Safe Fallback（安全範本保底）`;
         } else if (outcome.retriesUsed > 0) {
           statusText = `Evolved · 第 ${outcome.retriesUsed}/${MAX_SANDBOX_RETRIES} 次重試修復通過 ✓`;
         }
@@ -586,22 +558,316 @@
           slotIdx,
           slotLabel: slotTag,
           shaderName: evolvedShader.name,
-          promptNote: "Live API 實際送出之 Prompt",
+          promptNote: outcome.promptNote || "Live API 實際送出之 Prompt",
           userPrompt: outcome.initialUserPrompt,
-          repairAttempts: outcome.repairAttempts
+          repairAttempts: outcome.repairAttempts || []
         });
 
         slotOutcomeMap.set(slotIdx, {
           shader: evolvedShader,
           statusText,
-          retriesUsed: outcome.retriesUsed
+          retriesUsed: outcome.retriesUsed || 0
         });
 
         if (onSlotReady) onSlotReady(slotIdx, evolvedShader);
         if (onSlotState) onSlotState(slotIdx, { evolving: false });
+      };
+
+      // Case 1: Only 1 canvas slot needs evolution -> Single-slot request
+      if (targetIndices.length === 1) {
+        const slotIdx = targetIndices[0];
+        if (onSlotState) {
+          onSlotState(slotIdx, {
+            evolving: true,
+            label: `LLM ${operator} 生成中...`,
+            sublabel: "Single-Slot Generation"
+          });
+        }
+        const outcome = await this._generateWithSandboxRetry({
+          nextGen,
+          slotIdx,
+          slotTag: population[slotIdx].slotLabel,
+          variationIdx: 0,
+          operator,
+          elites,
+          fallbackCandidate: offlinePool[0],
+          genRecord,
+          onSlotState
+        });
+        finalizeSlot(slotIdx, outcome);
+        return;
+      }
+
+      // Case 2: Multiple slots (2..5) -> ONE Single Batch API Call (saves up to 80% Free Tier RPM quota!)
+      targetIndices.forEach((slotIdx, orderIdx) => {
+        if (onSlotState) {
+          onSlotState(slotIdx, {
+            evolving: true,
+            label: `LLM 批次 ${operator} 生成中...`,
+            sublabel: `Batch Request (1 API Call for ${targetIndices.length} Slots) · #${orderIdx + 1}`
+          });
+        }
       });
 
-      await Promise.allSettled(tasks);
+      const batchPrompt = this._buildBatchEvolutionPrompt(operator, elites, targetIndices.length);
+      let rawBatchReply = null;
+      let batchApiError = null;
+
+      try {
+        rawBatchReply = await this._callLLMWithRateLimitCooldown(
+          [{ role: "user", content: batchPrompt }],
+          (remainSec, totalSec) => {
+            targetIndices.forEach((slotIdx) => {
+              if (onSlotState) {
+                onSlotState(slotIdx, {
+                  evolving: true,
+                  label: `免費額度冷卻等待中 (${remainSec}s)`,
+                  sublabel: `HTTP 429 Rate Limit · 自動倒數 ${remainSec}/${totalSec}s 後繼續`
+                });
+              }
+            });
+          }
+        );
+      } catch (err) {
+        batchApiError = err;
+      }
+
+      // If batch request failed with fatal HTTP/quota error before returning any GLSL, apply clean fallback
+      if (!rawBatchReply) {
+        const errMsg = batchApiError && batchApiError.message ? batchApiError.message : String(batchApiError);
+        this._pushLog("FAIL", `[Gen ${nextGen} · 批次請求失敗] ${this._truncateError(errMsg, 340)}`);
+        this._notifyMonitor();
+
+        targetIndices.forEach((slotIdx, orderIdx) => {
+          const fallbackCandidate = offlinePool[orderIdx];
+          this.telemetry.fallbackCount++;
+          genRecord.genStats.fallbackCount++;
+          finalizeSlot(slotIdx, {
+            fragmentSource: fallbackCandidate.fragmentSource,
+            name: fallbackCandidate.name,
+            subtitle: `${fallbackCandidate.subtitle} · Safe Fallback`,
+            usedFallback: true,
+            fallbackReason: "Safe Fallback（API 限流／連線異常保底）",
+            retriesUsed: 0,
+            promptNote: "Live API 批次生成 Prompt（API 未回傳內容）",
+            initialUserPrompt: batchPrompt,
+            repairAttempts: []
+          });
+        });
+        return;
+      }
+
+      // Split batch reply into per-slot chunks
+      const chunks = this._splitBatchShaders(rawBatchReply, targetIndices.length);
+
+      // Validate and (if needed) sequentially repair individual slots to stay friendly to Free Tier RPM
+      for (let orderIdx = 0; orderIdx < targetIndices.length; orderIdx++) {
+        const slotIdx = targetIndices[orderIdx];
+        const slotTag = population[slotIdx].slotLabel;
+        const fallbackCandidate = offlinePool[orderIdx];
+        const chunk = chunks[orderIdx];
+
+        if (!chunk) {
+          // LLM returned fewer chunks than requested -> generate this individual slot cleanly
+          const singleOutcome = await this._generateWithSandboxRetry({
+            nextGen,
+            slotIdx,
+            slotTag,
+            variationIdx: orderIdx,
+            operator,
+            elites,
+            fallbackCandidate,
+            genRecord,
+            onSlotState
+          });
+          finalizeSlot(slotIdx, singleOutcome);
+          continue;
+        }
+
+        // We received actual GLSL candidate code for this slot -> count toward compilation benchmark
+        this.telemetry.totalGenerated++;
+        genRecord.genStats.generated++;
+
+        const parsed = this._extractGlslAndTitle(chunk, operator, nextGen, slotIdx);
+        if (onSlotState) {
+          onSlotState(slotIdx, {
+            evolving: true,
+            label: "離屏沙盒編譯驗證中...",
+            sublabel: "Off-Screen WebGL Validation"
+          });
+        }
+
+        const check = this.sandbox.validate(parsed.code);
+        if (check.ok) {
+          this.telemetry.firstTrySuccess++;
+          this.telemetry.finalSuccess++;
+          genRecord.genStats.firstTrySuccess++;
+          this._pushLog(
+            "PASS",
+            `[Gen ${nextGen} · ${slotTag}] 批次 ${operator}「${parsed.name}」初次沙盒編譯通過 ✓`
+          );
+          this._notifyMonitor();
+
+          finalizeSlot(slotIdx, {
+            fragmentSource: parsed.code,
+            name: parsed.name,
+            subtitle: `${parsed.subtitle} · ${operator}`,
+            usedFallback: false,
+            retriesUsed: 0,
+            promptNote: `Live API 批次生成 Prompt (Slot ${orderIdx + 1}/${targetIndices.length})`,
+            initialUserPrompt: batchPrompt,
+            repairAttempts: []
+          });
+        } else {
+          // First-pass compilation failed -> run targeted 1-shader repair loop (up to 5 retries)
+          const firstErr = check.error || "Unknown WebGL validation error.";
+          this._pushLog(
+            "FAIL",
+            `[Gen ${nextGen} · ${slotTag}] 批次初次編譯未通過：${this._truncateError(firstErr, 260)}`
+          );
+          this._notifyMonitor();
+
+          const singleSlotPrompt =
+            operator === "Mutation"
+              ? this._buildMutationPrompt(elites[0], orderIdx)
+              : this._buildCrossoverPrompt(elites, orderIdx);
+
+          const repairedOutcome = await this._repairBrokenShaderLoop({
+            nextGen,
+            slotIdx,
+            slotTag,
+            operator,
+            initialPrompt: singleSlotPrompt,
+            brokenCode: parsed.code,
+            initialError: firstErr,
+            fallbackCandidate,
+            genRecord,
+            onSlotState
+          });
+
+          finalizeSlot(slotIdx, repairedOutcome);
+        }
+      }
+    }
+
+    /**
+     * Repairs a shader that failed 1st-pass WebGL compilation (up to MAX_SANDBOX_RETRIES = 5 retries),
+     * automatically waiting out HTTP 429 rate-limit windows without wasting repair attempts.
+     */
+    async _repairBrokenShaderLoop(params) {
+      const {
+        nextGen,
+        slotIdx,
+        slotTag,
+        operator,
+        initialPrompt,
+        brokenCode,
+        initialError,
+        fallbackCandidate,
+        genRecord,
+        onSlotState
+      } = params;
+
+      const messages = [{ role: "user", content: initialPrompt }];
+      const repairAttempts = [];
+      let lastCode = brokenCode;
+      let lastError = initialError;
+
+      for (let retry = 1; retry <= MAX_SANDBOX_RETRIES; retry++) {
+        this.telemetry.totalRetryAttempts++;
+        if (genRecord) genRecord.genStats.totalRetryAttempts++;
+
+        if (onSlotState) {
+          onSlotState(slotIdx, {
+            evolving: true,
+            label: `沙盒自動修復重試 (${retry}/${MAX_SANDBOX_RETRIES})`,
+            sublabel: this._truncateError(lastError, 64)
+          });
+        }
+
+        const repairPrompt = this._buildCompilerRepairPrompt(lastError);
+        repairAttempts.push({
+          retry,
+          compilerError: lastError,
+          repairPrompt
+        });
+
+        messages.push({ role: "assistant", content: lastCode || "// Invalid GLSL" });
+        messages.push({ role: "user", content: repairPrompt });
+
+        try {
+          const rawReply = await this._callLLMWithRateLimitCooldown(
+            messages,
+            (remainSec, totalSec) => {
+              if (onSlotState) {
+                onSlotState(slotIdx, {
+                  evolving: true,
+                  label: `免費額度冷卻等待中 (${remainSec}s)`,
+                  sublabel: `HTTP 429 冷卻 ${remainSec}/${totalSec}s 後繼續重試 ${retry}/${MAX_SANDBOX_RETRIES}`
+                });
+              }
+            }
+          );
+
+          const parsed = this._extractGlslAndTitle(rawReply, operator, nextGen, slotIdx);
+          lastCode = parsed.code;
+
+          const check = this.sandbox.validate(lastCode);
+          if (check.ok) {
+            this.telemetry.retriedSuccess++;
+            this.telemetry.finalSuccess++;
+            if (genRecord) genRecord.genStats.retriedSuccess++;
+            this._pushLog(
+              "RETRY_OK",
+              `[Gen ${nextGen} · ${slotTag}] 第 ${retry}/${MAX_SANDBOX_RETRIES} 次自動重試修復成功 ✓（「${parsed.name}」）`
+            );
+            this._notifyMonitor();
+
+            return {
+              fragmentSource: lastCode,
+              name: parsed.name,
+              subtitle: `${parsed.subtitle} · ${operator}`,
+              usedFallback: false,
+              retriesUsed: retry,
+              initialUserPrompt: initialPrompt,
+              repairAttempts
+            };
+          }
+
+          lastError = check.error || "Unknown WebGL validation error.";
+          this._pushLog(
+            "RETRY_FAIL",
+            `[Gen ${nextGen} · ${slotTag}] 重試 ${retry}/${MAX_SANDBOX_RETRIES} 編譯未通過：${this._truncateError(lastError, 260)}`
+          );
+          this._notifyMonitor();
+        } catch (apiErr) {
+          const msg = apiErr && apiErr.message ? apiErr.message : String(apiErr);
+          this._pushLog(
+            "WARN",
+            `[Gen ${nextGen} · ${slotTag}] 修復期間 API 中斷：${this._truncateError(msg, 320)}`
+          );
+          this._notifyMonitor();
+          break;
+        }
+      }
+
+      this.telemetry.fallbackCount++;
+      if (genRecord) genRecord.genStats.fallbackCount++;
+      this._pushLog(
+        "FALLBACK",
+        `[Gen ${nextGen} · ${slotTag}] 重試未通過，已啟用預驗證安全範本「${fallbackCandidate.name}」防止黑屏`
+      );
+      this._notifyMonitor();
+
+      return {
+        fragmentSource: fallbackCandidate.fragmentSource,
+        name: fallbackCandidate.name,
+        subtitle: `${fallbackCandidate.subtitle} · Safe Fallback`,
+        usedFallback: true,
+        retriesUsed: repairAttempts.length,
+        initialUserPrompt: initialPrompt,
+        repairAttempts
+      };
     }
 
     async _generateWithSandboxRetry(params) {
@@ -617,155 +883,270 @@
         onSlotState
       } = params;
 
-      this.telemetry.totalGenerated++;
-      if (genRecord) genRecord.genStats.generated++;
-
       const initialUserPrompt =
         operator === "Mutation"
           ? this._buildMutationPrompt(elites[0], variationIdx)
           : this._buildCrossoverPrompt(elites, variationIdx);
 
-      const messages = [{ role: "user", content: initialUserPrompt }];
-      const repairAttempts = [];
-      let lastCode = "";
-      let lastError = "";
-      let lastFailureWasGlsl = false;
-
-      // Attempt 0 (Initial Generation) + Retries 1..5 (Up to 5 Automatic Repairs)
-      for (let attempt = 0; attempt <= MAX_SANDBOX_RETRIES; attempt++) {
-        const isRetry = attempt > 0;
-        if (isRetry) {
-          this.telemetry.totalRetryAttempts++;
-          if (genRecord) genRecord.genStats.totalRetryAttempts++;
-
-          if (onSlotState) {
-            onSlotState(slotIdx, {
-              evolving: true,
-              label: lastFailureWasGlsl
-                ? `沙盒自動修復重試 (${attempt}/${MAX_SANDBOX_RETRIES})`
-                : `API 連線重試 (${attempt}/${MAX_SANDBOX_RETRIES})`,
-              sublabel: this._truncateError(lastError, 64)
-            });
-          }
-
-          // Only append GLSL compiler repair turns if the previous attempt actually returned GLSL that failed compilation
-          if (lastFailureWasGlsl) {
-            const repairPrompt = this._buildCompilerRepairPrompt(lastError);
-            repairAttempts.push({
-              retry: attempt,
-              compilerError: lastError,
-              repairPrompt
-            });
-
-            messages.push({
-              role: "assistant",
-              content: lastCode || "// Invalid GLSL output"
-            });
-            messages.push({
-              role: "user",
-              content: repairPrompt
-            });
-          }
-        }
-
-        try {
-          const rawReply = await this._callLLM(messages);
-          const parsed = this._extractGlslAndTitle(rawReply, operator, nextGen, slotIdx);
-          lastCode = parsed.code;
-
-          if (onSlotState) {
-            onSlotState(slotIdx, {
-              evolving: true,
-              label: isRetry ? `重試 ${attempt}/${MAX_SANDBOX_RETRIES} · 沙盒編譯中...` : "離屏沙盒編譯驗證中...",
-              sublabel: "Off-Screen WebGL Validation"
-            });
-          }
-
-          const check = this.sandbox.validate(lastCode);
-          if (check.ok) {
-            if (!isRetry) {
-              this.telemetry.firstTrySuccess++;
-              this.telemetry.finalSuccess++;
-              if (genRecord) genRecord.genStats.firstTrySuccess++;
-              this._pushLog(
-                "PASS",
-                `[Gen ${nextGen} · ${slotTag}] LLM ${operator}「${parsed.name}」初次沙盒編譯通過 ✓`
-              );
-            } else {
-              this.telemetry.retriedSuccess++;
-              this.telemetry.finalSuccess++;
-              if (genRecord) genRecord.genStats.retriedSuccess++;
-              this._pushLog(
-                "RETRY_OK",
-                `[Gen ${nextGen} · ${slotTag}] 第 ${attempt}/${MAX_SANDBOX_RETRIES} 次自動重試修復成功 ✓（「${parsed.name}」）`
-              );
+      let rawReply;
+      try {
+        rawReply = await this._callLLMWithRateLimitCooldown(
+          [{ role: "user", content: initialUserPrompt }],
+          (remainSec, totalSec) => {
+            if (onSlotState) {
+              onSlotState(slotIdx, {
+                evolving: true,
+                label: `免費額度冷卻等待中 (${remainSec}s)`,
+                sublabel: `HTTP 429 Rate Limit · 自動倒數 ${remainSec}/${totalSec}s 後繼續`
+              });
             }
-            this._notifyMonitor();
+          }
+        );
+      } catch (apiErr) {
+        const msg = apiErr && apiErr.message ? apiErr.message : String(apiErr);
+        this._pushLog("FAIL", `[Gen ${nextGen} · ${slotTag}] API 請求失敗 — ${this._truncateError(msg, 340)}`);
+        this.telemetry.fallbackCount++;
+        if (genRecord) genRecord.genStats.fallbackCount++;
+        this._pushLog(
+          "FALLBACK",
+          `[Gen ${nextGen} · ${slotTag}] API 未回傳程式碼，已啟用安全範本「${fallbackCandidate.name}」防止黑屏`
+        );
+        this._notifyMonitor();
 
-            return {
-              fragmentSource: lastCode,
-              name: parsed.name,
-              subtitle: `${parsed.subtitle} · ${operator}`,
-              usedFallback: false,
-              retriesUsed: attempt,
-              initialUserPrompt,
-              repairAttempts
-            };
+        return {
+          fragmentSource: fallbackCandidate.fragmentSource,
+          name: fallbackCandidate.name,
+          subtitle: `${fallbackCandidate.subtitle} · Safe Fallback`,
+          usedFallback: true,
+          fallbackReason: "Safe Fallback（API 限流／連線異常保底）",
+          retriesUsed: 0,
+          initialUserPrompt,
+          repairAttempts: []
+        };
+      }
+
+      // LLM successfully returned candidate shader text -> count in GLSL compilation telemetry
+      this.telemetry.totalGenerated++;
+      if (genRecord) genRecord.genStats.generated++;
+
+      const parsed = this._extractGlslAndTitle(rawReply, operator, nextGen, slotIdx);
+      if (onSlotState) {
+        onSlotState(slotIdx, {
+          evolving: true,
+          label: "離屏沙盒編譯驗證中...",
+          sublabel: "Off-Screen WebGL Validation"
+        });
+      }
+
+      const check = this.sandbox.validate(parsed.code);
+      if (check.ok) {
+        this.telemetry.firstTrySuccess++;
+        this.telemetry.finalSuccess++;
+        if (genRecord) genRecord.genStats.firstTrySuccess++;
+        this._pushLog(
+          "PASS",
+          `[Gen ${nextGen} · ${slotTag}] LLM ${operator}「${parsed.name}」初次沙盒編譯通過 ✓`
+        );
+        this._notifyMonitor();
+
+        return {
+          fragmentSource: parsed.code,
+          name: parsed.name,
+          subtitle: `${parsed.subtitle} · ${operator}`,
+          usedFallback: false,
+          retriesUsed: 0,
+          initialUserPrompt,
+          repairAttempts: []
+        };
+      }
+
+      const firstErr = check.error || "Unknown WebGL validation error.";
+      this._pushLog(
+        "FAIL",
+        `[Gen ${nextGen} · ${slotTag}] 初次沙盒編譯未通過：${this._truncateError(firstErr, 260)}`
+      );
+      this._notifyMonitor();
+
+      return this._repairBrokenShaderLoop({
+        nextGen,
+        slotIdx,
+        slotTag,
+        operator,
+        initialPrompt: initialUserPrompt,
+        brokenCode: parsed.code,
+        initialError: firstErr,
+        fallbackCandidate,
+        genRecord,
+        onSlotState
+      });
+    }
+
+    /**
+     * Wraps `_callLLM` with automatic HTTP 429 rate-limit cooldown parsing (`Please retry in XX.Xs`),
+     * waiting out per-minute Free Tier windows automatically instead of failing or burning compile retries.
+     */
+    async _callLLMWithRateLimitCooldown(messages, onCooldownTick) {
+      const maxRateLimitWaits = 2;
+
+      for (let waitRound = 0; waitRound <= maxRateLimitWaits; waitRound++) {
+        try {
+          return await this._callLLM(messages);
+        } catch (err) {
+          const is429 = err && err.httpStatus === 429;
+          const msg = (err && err.message) || "";
+          const isDailyExhausted =
+            /(per_day|PerDay|requests_per_day|daily)/i.test(msg) &&
+            !/(per_minute|requests per minute)/i.test(msg);
+
+          if (!is429 || isDailyExhausted || waitRound === maxRateLimitWaits) {
+            if (is429 && isDailyExhausted) {
+              this._pushLog(
+                "WARN",
+                "[免費額度提示] 今日免費 API 每日總請求額度 (RPD) 已用盡，請更換新 API Key 或切換至 Demo 離線保險模式。"
+              );
+              this._notifyMonitor();
+            }
+            throw err;
           }
 
-          lastFailureWasGlsl = true;
-          lastError = check.error || "Unknown WebGL validation error.";
+          const waitSec = this._extractRetryAfterSeconds(msg);
           this._pushLog(
-            isRetry ? "RETRY_FAIL" : "FAIL",
-            `[Gen ${nextGen} · ${slotTag}] ${isRetry ? `重試 ${attempt}/${MAX_SANDBOX_RETRIES}` : "初次沙盒編譯"}未通過：${this._truncateError(lastError, 260)}`
-          );
-          this._notifyMonitor();
-        } catch (apiErr) {
-          lastFailureWasGlsl = false;
-          lastError = apiErr && apiErr.message ? apiErr.message : String(apiErr);
-          const httpCode = apiErr && apiErr.httpStatus ? apiErr.httpStatus : null;
-
-          this._pushLog(
-            isRetry ? "RETRY_FAIL" : "FAIL",
-            `[Gen ${nextGen} · ${slotTag}] ${isRetry ? `API 重試 ${attempt}/${MAX_SANDBOX_RETRIES}` : "API 請求失敗"} — ${this._truncateError(lastError, 340)}`
+            "WARN",
+            `[HTTP 429 自動冷卻] 觸發免費版每分鐘 15 次請求限制，系統自動等待 ${waitSec} 秒額度重置後繼續生成（不計入編譯失敗）...`
           );
           this._notifyMonitor();
 
-          // Fatal client/config HTTP errors (400, 401, 403, unresolved 404) won't succeed by repeating the exact same bad key/model
-          if (httpCode === 400 || httpCode === 401 || httpCode === 403 || httpCode === 404) {
-            this._pushLog(
-              "WARN",
-              `[Gen ${nextGen} · ${slotTag}] 偵測到 HTTP ${httpCode} 設定／權限／端點錯誤，停止無效重試並請檢查 API 設定（模型或金鑰）。`
-            );
-            this._notifyMonitor();
-            break;
-          }
-
-          // Transient rate-limit (429) or server overload (5xx): wait backoff before next attempt
-          if (attempt < MAX_SANDBOX_RETRIES) {
-            await this._sleep((attempt + 1) * 1200);
+          for (let rem = waitSec; rem > 0; rem--) {
+            if (typeof onCooldownTick === "function") {
+              onCooldownTick(rem, waitSec);
+            }
+            await this._sleep(1000);
           }
         }
       }
 
-      // Retries exhausted or non-retryable HTTP error -> Engage Verified Safe Evolution Template Fallback (Zero Black Screen)
-      this.telemetry.fallbackCount++;
-      if (genRecord) genRecord.genStats.fallbackCount++;
-      this._pushLog(
-        "FALLBACK",
-        `[Gen ${nextGen} · ${slotTag}] 未取得有效編譯結果，已啟用預驗證安全範本「${fallbackCandidate.name}」防止黑屏`
-      );
-      this._notifyMonitor();
+      return this._callLLM(messages);
+    }
 
-      return {
-        fragmentSource: fallbackCandidate.fragmentSource,
-        name: fallbackCandidate.name,
-        subtitle: `${fallbackCandidate.subtitle} · Safe Fallback`,
-        usedFallback: true,
-        retriesUsed: repairAttempts.length,
-        initialUserPrompt,
-        repairAttempts
-      };
+    _extractRetryAfterSeconds(errorMessage) {
+      const text = String(errorMessage || "");
+      const m = text.match(/retry in\s+([0-9]+(?:\.[0-9]+)?)\s*s/i);
+      if (m && m[1]) {
+        const parsed = parseFloat(m[1]);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          return Math.min(68, Math.max(5, Math.ceil(parsed) + 2));
+        }
+      }
+      return 24;
+    }
+
+    /**
+     * Builds a single combined prompt requesting `count` distinct evolved WebGL 1.0 shaders at once,
+     * cutting Free Tier API request count by up to 80% (1 request per Evolve click instead of 5).
+     */
+    _buildBatchEvolutionPrompt(operator, elites, count) {
+      const angles = operator === "Mutation" ? MUTATION_VARIATION_ANGLES : CROSSOVER_VARIATION_ANGLES;
+      const slotDirectives = [];
+      for (let i = 0; i < count; i++) {
+        slotDirectives.push(`- ===SHADER_${i + 1}===: ${angles[i % angles.length]}`);
+      }
+
+      const parentSection =
+        operator === "Mutation"
+          ? [
+              `PARENT SHADER (${elites[0].slotLabel} ${elites[0].name} - ${elites[0].subtitle}):`,
+              elites[0].fragmentSource.trim()
+            ].join("\n")
+          : elites
+              .map((p, idx) =>
+                [
+                  `// --- PARENT ${idx + 1} (${p.slotLabel} ${p.name} - ${p.subtitle}) ---`,
+                  p.fragmentSource.trim()
+                ].join("\n")
+              )
+              .join("\n\n");
+
+      const delimiterExample = [];
+      for (let i = 0; i < count; i++) {
+        delimiterExample.push(
+          `===SHADER_${i + 1}===\n// NAME: 創意名稱${i + 1} | English Title ${i + 1}\nprecision mediump float;\nuniform float iTime;\nuniform vec2 iResolution;\nuniform float u_audio;\nvoid main() {\n  // complete distinct WebGL 1.0 shader ${i + 1}...\n  gl_FragColor = vec4(col, 1.0);\n}`
+        );
+      }
+
+      return [
+        operator === "Mutation"
+          ? `TASK: Generate ${count} DISTINCT Evolutionary MUTATION offspring (Section 4.2 Single-Parent Evolution) from the parent shader below in ONE single response.`
+          : `TASK: Generate ${count} DISTINCT Evolutionary CROSSOVER hybrid offspring (Section 4.2 Multi-Parent Evolution) fusing the ${elites.length} parent shaders below in ONE single response.`,
+        "",
+        "VARIATION DIRECTIVES FOR EACH OFFSPRING:",
+        slotDirectives.join("\n"),
+        "",
+        parentSection,
+        "",
+        `STRICT BATCH OUTPUT FORMAT (Output ALL ${count} complete, self-contained raw WebGL 1.0 GLSL ES 1.00 shaders separated by exact ===SHADER_N=== markers, NO markdown \`\`\` fences, NO prose, NO Shadertoy mainImage):`,
+        delimiterExample.join("\n")
+      ].join("\n");
+    }
+
+    /**
+     * Splits a multi-shader batch response into individual shader chunks.
+     */
+    _splitBatchShaders(rawBatchText, expectedCount) {
+      const normalized = String(rawBatchText || "").replace(/\r\n/g, "\n");
+
+      // Strategy 1: Explicit ===SHADER_1=== ... ===SHADER_N=== markers
+      const markerRegex = /={3,}\s*SHADER[_\s-]*\d+\s*={3,}/gi;
+      if (markerRegex.test(normalized)) {
+        const parts = normalized
+          .split(/={3,}\s*SHADER[_\s-]*\d+\s*={3,}/i)
+          .map((s) => s.trim())
+          .filter((s) => /void\s+main\s*\(|gl_FragColor/.test(s));
+        if (parts.length > 0) {
+          return parts.slice(0, expectedCount);
+        }
+      }
+
+      // Strategy 2: Multiple fenced ```...``` blocks each containing a full shader
+      const fenced = [];
+      const fenceRe = /```[^\n`]*\n([\s\S]*?)```/g;
+      let fm;
+      while ((fm = fenceRe.exec(normalized)) !== null) {
+        if (fm[1] && /void\s+main\s*\(/.test(fm[1])) {
+          fenced.push(fm[1].trim());
+        }
+      }
+      if (fenced.length > 0) {
+        return fenced.slice(0, expectedCount);
+      }
+
+      // Strategy 3: Split at each `// NAME:` comment header
+      const nameIndices = [];
+      const nameRe = /\/\/\s*NAME\s*:/gi;
+      let nm;
+      while ((nm = nameRe.exec(normalized)) !== null) {
+        nameIndices.push(nm.index);
+      }
+      if (nameIndices.length >= 2) {
+        const chunks = [];
+        for (let i = 0; i < nameIndices.length; i++) {
+          const slice = normalized.slice(
+            nameIndices[i],
+            i + 1 < nameIndices.length ? nameIndices[i + 1] : normalized.length
+          );
+          if (/void\s+main\s*\(/.test(slice)) {
+            chunks.push(slice.trim());
+          }
+        }
+        if (chunks.length > 0) {
+          return chunks.slice(0, expectedCount);
+        }
+      }
+
+      // Fallback: if only 1 shader was emitted, return it as element 0
+      if (/void\s+main\s*\(/.test(normalized)) {
+        return [normalized];
+      }
+      return [];
     }
 
     /* =======================================================================
@@ -1012,6 +1393,25 @@
 
         if (!pingResp.ok) {
           const err = await this._parseHttpError(pingResp, "Gemini API", `models/${model}:generateContent`);
+          // If v1beta/models succeeded and generateContent returned 429 per-minute rate limit,
+          // the API key & model ARE valid — just momentarily in Free Tier 60s cooldown!
+          if (pingResp.status === 429 && /per_minute|requests per minute/i.test(err.message)) {
+            const waitSec = this._extractRetryAfterSeconds(err.message);
+            this._pushLog(
+              "WARN",
+              `[API 金鑰有效 · 額度冷卻中] 模型「${model}」驗證存在，目前免費版每分鐘 15 次額度冷卻約 ${waitSec} 秒後即自動恢復。`
+            );
+            this._notifyMonitor();
+            return {
+              ok: true,
+              provider: "gemini",
+              resolvedModel: model,
+              autoSwitchedFrom,
+              rateLimitedCooldownSec: waitSec,
+              availableModels: discovery.models.slice(0, 12)
+            };
+          }
+
           this._pushLog("FAIL", `[API 測試失敗] ${err.message}`);
           this._notifyMonitor();
           throw err;
@@ -1119,11 +1519,11 @@
               contents,
               generationConfig: {
                 temperature: 0.8,
-                maxOutputTokens: 8192
+                maxOutputTokens: 16384
               }
             })
           },
-          60000
+          75000
         );
       } catch (netErr) {
         throw new Error(`Gemini 網路連線失敗 (${endpointTag}): ${netErr && netErr.message ? netErr.message : String(netErr)}`);
