@@ -1172,25 +1172,27 @@
           const methods = m && m.supportedGenerationMethods;
           if (!Array.isArray(methods) || !methods.includes("generateContent")) return false;
           const id = String(m.name || "").replace(/^models\//i, "").toLowerCase();
-          if (!id.startsWith("gemini")) return false;
+          if (!id.startsWith("gemini") && !id.startsWith("gemma-3-27b")) return false;
           // Exclude non-shader/specialized modalities
-          if (/(embedding|imagen|veo|tts|audio|vision|robotics|aqa|computer-use|learnlm)/.test(id)) {
+          if (/(embedding|imagen|veo|tts|audio|vision|robotics|aqa|computer-use|learnlm|thinking)/.test(id)) {
             return false;
           }
           return true;
         })
         .map((m) => String(m.name || "").replace(/^models\//i, ""));
 
-      // Score models so fast current Flash models come first
+      // Score models across diverse serving pools (Flash -> Flash-Lite -> 2.5/2.0 Flash -> Pro -> Gemma 27B backup)
       const scoreModel = (id) => {
         const lower = id.toLowerCase();
         if (lower === "gemini-flash-latest") return 1000;
-        if (lower.includes("gemini-3") && lower.includes("flash") && !lower.includes("lite")) return 950;
-        if (lower.includes("flash") && lower.includes("latest")) return 900;
-        if (lower.includes("gemini-2.5-flash") && !lower.includes("lite")) return 850;
-        if (lower.includes("flash") && !lower.includes("lite") && !lower.includes("8b")) return 800;
+        if (lower === "gemini-2.5-flash") return 960;
+        if (lower.includes("gemini-3") && lower.includes("flash") && !lower.includes("lite")) return 940;
+        if (lower === "gemini-2.5-flash-lite") return 910;
+        if (lower === "gemini-flash-lite-latest") return 890;
+        if (lower.includes("flash") && !lower.includes("8b")) return 830;
         if (lower === "gemini-pro-latest") return 760;
         if (lower.includes("pro")) return 700;
+        if (lower.startsWith("gemma-3-27b")) return 400;
         return 500;
       };
 
@@ -1221,86 +1223,137 @@
 
       if (provider === "gemini") {
         const key = ((override && override.apiKey) || this.config.geminiApiKey || "").trim();
-        let model = this._normalizeGeminiModel((override && override.model) || this.config.geminiModel);
+        const requestedModel = this._normalizeGeminiModel((override && override.model) || this.config.geminiModel);
         if (!key) {
           throw new Error("請先輸入 Gemini API Key 再進行連線測試。");
         }
 
         if (onProgress) onProgress("步驟 1/2：正在查詢 Gemini v1beta/models 可用模型清單...");
         const discovery = await this.discoverGeminiModels(key);
-        let autoSwitchedFrom = null;
-        if (discovery.models.length > 0 && !discovery.models.includes(model)) {
-          autoSwitchedFrom = model;
-          model = discovery.bestModel;
+
+        // Build diverse multi-model failover queue (requested model first, then up to 5 alternative serving pools)
+        const candidateQueue = [];
+        if (!discovery.models.length || discovery.models.includes(requestedModel)) {
+          candidateQueue.push(requestedModel);
         }
+        discovery.models.forEach((m) => {
+          if (!candidateQueue.includes(m)) candidateQueue.push(m);
+        });
+        const modelsToTry = candidateQueue.slice(0, 6);
 
         if (override && typeof override.onModelsDiscovered === "function") {
-          override.onModelsDiscovered(discovery.models.slice(0, 15), model);
+          override.onModelsDiscovered(discovery.models.slice(0, 15), modelsToTry[0]);
         }
 
-        if (onProgress) {
-          onProgress(`步驟 2/2：金鑰有效（偵測到 ${discovery.models.length} 個模型），正在實測「${model}」生成回應（免費層約需 3~20 秒）...`);
-        }
+        let lastErr = null;
+        let lastRateLimitWaitSec = null;
+        let rateLimitedModel = null;
 
-        // Send minimal ping with 35s timeout (accommodates Free Tier queue & thinking models)
-        const pingUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-        const pingResp = await this._fetchWithTimeout(
-          pingUrl,
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "x-goog-api-key": key
-            },
-            body: JSON.stringify({
-              contents: [{ role: "user", parts: [{ text: "OK" }] }],
-              generationConfig: { maxOutputTokens: 64 }
-            })
-          },
-          35000
-        );
+        for (let idx = 0; idx < modelsToTry.length; idx++) {
+          const candidateModel = modelsToTry[idx];
+          if (onProgress) {
+            if (idx === 0) {
+              onProgress(`步驟 2/2：金鑰有效（偵測到 ${discovery.models.length} 個模型），正在實測「${candidateModel}」...`);
+            } else {
+              onProgress(`自動備援切換 (${idx + 1}/${modelsToTry.length})：前一模型尖峰擁塞，正在改測「${candidateModel}」...`);
+            }
+          }
 
-        if (!pingResp.ok) {
-          const err = await this._parseHttpError(pingResp, "Gemini API", `models/${model}:generateContent`);
-          // If v1beta/models succeeded and generateContent returned 429 per-minute rate limit,
-          // the API key & model ARE valid — just momentarily in Free Tier 60s cooldown!
-          if (pingResp.status === 429 && /per_minute|requests per minute/i.test(err.message)) {
-            const waitSec = this._extractRetryAfterSeconds(err.message);
+          const pingUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidateModel)}:generateContent`;
+          let pingResp;
+          try {
+            pingResp = await this._fetchWithTimeout(
+              pingUrl,
+              {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  "x-goog-api-key": key
+                },
+                body: JSON.stringify({
+                  contents: [{ role: "user", parts: [{ text: "OK" }] }],
+                  generationConfig: { maxOutputTokens: 64 }
+                })
+              },
+              18000
+            );
+          } catch (timeoutOrNetErr) {
+            lastErr = timeoutOrNetErr;
             this._pushLog(
               "WARN",
-              `[API 金鑰有效 · 額度冷卻中] 模型「${model}」驗證存在，目前免費版每分鐘 15 次額度冷卻約 ${waitSec} 秒後即自動恢復。`
+              `[測試備援] 模型「${candidateModel}」回應逾時，自動改測下一顆可用模型...`
             );
             this._notifyMonitor();
+            continue;
+          }
+
+          if (pingResp.ok) {
+            const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(1);
+            const autoSwitchedFrom = candidateModel !== requestedModel ? requestedModel : null;
+            if (autoSwitchedFrom) {
+              this.saveConfig({ geminiModel: candidateModel });
+            }
+            const note = autoSwitchedFrom
+              ? `（原模型 ${autoSwitchedFrom} 尖峰擁塞或不可用，已自動切換並儲存為順暢模型 ${candidateModel}）`
+              : "";
+            this._pushLog("PASS", `[API 測試成功] Gemini HTTP 200（${elapsedSec}s），使用模型：${candidateModel}${note}`);
+            this._notifyMonitor();
+
             return {
               ok: true,
               provider: "gemini",
-              resolvedModel: model,
+              resolvedModel: candidateModel,
               autoSwitchedFrom,
-              rateLimitedCooldownSec: waitSec,
+              elapsedSec,
               availableModels: discovery.models.slice(0, 12)
             };
           }
 
-          this._pushLog("FAIL", `[API 測試失敗] ${err.message}`);
-          this._notifyMonitor();
-          throw err;
+          const err = await this._parseHttpError(pingResp, "Gemini API", `models/${candidateModel}:generateContent`);
+          lastErr = err;
+
+          if (pingResp.status === 429 && /per_minute|requests per minute/i.test(err.message)) {
+            lastRateLimitWaitSec = this._extractRetryAfterSeconds(err.message);
+            rateLimitedModel = candidateModel;
+          }
+
+          // On 503 (High Demand), 502, 504, 404, or 429, immediately hop to the next model pool!
+          if ([404, 429, 500, 502, 503, 504].includes(pingResp.status) && idx + 1 < modelsToTry.length) {
+            this._pushLog(
+              "WARN",
+              `[自動繞道] 模型「${candidateModel}」回傳 HTTP ${pingResp.status}（伺服器擁塞或限流），自動切換測試「${modelsToTry[idx + 1]}」...`
+            );
+            this._notifyMonitor();
+            continue;
+          }
+
+          // Non-recoverable auth/permission errors (400/401/403) stop immediately
+          if ([400, 401, 403].includes(pingResp.status)) {
+            break;
+          }
         }
 
-        const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(1);
-        const note = autoSwitchedFrom
-          ? `（原模型 ${autoSwitchedFrom} 不支援此金鑰，已自動切換為 ${model}）`
-          : "";
-        this._pushLog("PASS", `[API 測試成功] Gemini HTTP 200（${elapsedSec}s），使用模型：${model}${note}`);
-        this._notifyMonitor();
+        // If all tested models were only in temporary 60s RPM cooldown, key is still valid
+        if (lastRateLimitWaitSec !== null && rateLimitedModel) {
+          this._pushLog(
+            "WARN",
+            `[API 金鑰有效 · 額度冷卻中] 模型「${rateLimitedModel}」驗證存在，免費版每分鐘額度約 ${lastRateLimitWaitSec} 秒後恢復。`
+          );
+          this._notifyMonitor();
+          return {
+            ok: true,
+            provider: "gemini",
+            resolvedModel: rateLimitedModel,
+            autoSwitchedFrom: null,
+            rateLimitedCooldownSec: lastRateLimitWaitSec,
+            availableModels: discovery.models.slice(0, 12)
+          };
+        }
 
-        return {
-          ok: true,
-          provider: "gemini",
-          resolvedModel: model,
-          autoSwitchedFrom,
-          elapsedSec,
-          availableModels: discovery.models.slice(0, 12)
-        };
+        const finalErr = lastErr || new Error("所有可用 Gemini 模型目前均處於 Google 伺服器尖峰擁塞 (HTTP 503)，請稍候再試。");
+        this._pushLog("FAIL", `[API 測試失敗] ${finalErr.message}`);
+        this._notifyMonitor();
+        throw finalErr;
       }
 
       // OpenAI / Compatible test
@@ -1351,18 +1404,21 @@
 
     async _callLLM(messages) {
       if (this.config.provider === "gemini") {
-        return this._callGemini(messages, false);
+        return this._callGemini(messages, new Set());
       }
       return this._callOpenAI(messages);
     }
 
-    async _callGemini(messages, alreadyRetriedModelDiscovery) {
+    async _callGemini(messages, triedModelsSet) {
       const apiKey = this.config.geminiApiKey;
       if (!apiKey) {
         throw new Error("尚未設定 Gemini API Key，請開啟右上角齒輪設定填入或切換至 Demo 離線模式。");
       }
 
+      const triedModels = triedModelsSet instanceof Set ? triedModelsSet : new Set();
       const model = this._normalizeGeminiModel(this.config.geminiModel || DEFAULT_GEMINI_MODEL);
+      triedModels.add(model);
+
       const endpointTag = `models/${model}:generateContent`;
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
@@ -1370,6 +1426,31 @@
         role: m.role === "assistant" ? "model" : "user",
         parts: [{ text: m.content }]
       }));
+
+      // Note: Gemma models on v1beta do not accept `systemInstruction` field — prepend system prompt into first user turn if Gemma backup is used
+      const isGemmaBackup = model.toLowerCase().startsWith("gemma");
+      const requestBody = isGemmaBackup
+        ? {
+            contents: contents.map((c, idx) =>
+              idx === 0 && c.role === "user"
+                ? { role: "user", parts: [{ text: `${SYSTEM_PROMPT}\n\n${c.parts[0].text}` }] }
+                : c
+            ),
+            generationConfig: {
+              temperature: 0.8,
+              maxOutputTokens: 8192
+            }
+          }
+        : {
+            systemInstruction: {
+              parts: [{ text: SYSTEM_PROMPT }]
+            },
+            contents,
+            generationConfig: {
+              temperature: 0.8,
+              maxOutputTokens: 8192
+            }
+          };
 
       let resp;
       try {
@@ -1381,18 +1462,9 @@
               "Content-Type": "application/json",
               "x-goog-api-key": apiKey
             },
-            body: JSON.stringify({
-              systemInstruction: {
-                parts: [{ text: SYSTEM_PROMPT }]
-              },
-              contents,
-              generationConfig: {
-                temperature: 0.8,
-                maxOutputTokens: 16384
-              }
-            })
+            body: JSON.stringify(requestBody)
           },
-          75000
+          45000
         );
       } catch (netErr) {
         throw new Error(`Gemini 網路連線失敗 (${endpointTag}): ${netErr && netErr.message ? netErr.message : String(netErr)}`);
@@ -1401,29 +1473,31 @@
       if (!resp.ok) {
         const httpErr = await this._parseHttpError(resp, "Gemini API", endpointTag);
 
-        // Automatic 404 Self-Recovery: query v1beta/models to switch away from retired/unsupported model names
-        if (resp.status === 404 && !alreadyRetriedModelDiscovery) {
-          this._pushLog(
-            "WARN",
-            `[模型自動偵測] ${httpErr.message} ➔ 正在查詢 v1beta/models 自動切換可用模型...`
-          );
-          this._notifyMonitor();
-
+        // Automatic Multi-Model Failover on 503 (High Demand), 502/504, 404, or per-model 429 (try up to 5 distinct serving pools!)
+        if ([404, 429, 500, 502, 503, 504].includes(resp.status) && triedModels.size < 5) {
           try {
             const discovery = await this._discoverBestGeminiModelDedup(apiKey);
-            if (discovery.bestModel && discovery.bestModel !== model) {
-              this.saveConfig({ geminiModel: discovery.bestModel });
+            const nextModel = (discovery.models || []).find((m) => !triedModels.has(m));
+            if (nextModel) {
+              const reasonLabel =
+                resp.status === 503
+                  ? "Google 伺服器尖峰擁塞 (HTTP 503)"
+                  : resp.status === 429
+                    ? "單一模型免費額度達上限 (HTTP 429)"
+                    : `HTTP ${resp.status}`;
+
+              this.saveConfig({ geminiModel: nextModel });
               this._pushLog(
-                "INFO",
-                `[模型自動切換] 已將 Gemini 模型由「${model}」自動更新為可用模型「${discovery.bestModel}」並重試請求 ✓`
+                "WARN",
+                `[自動備援切換] 模型「${model}」遭遇 ${reasonLabel} ➔ 已自動切換至順暢模型「${nextModel}」接手生成 ✓`
               );
               this._notifyMonitor();
-              return this._callGemini(messages, true);
+              return this._callGemini(messages, triedModels);
             }
           } catch (discErr) {
             this._pushLog(
               "FAIL",
-              `[模型清單查詢失敗] ${discErr && discErr.message ? discErr.message : String(discErr)}`
+              `[備援模型清單查詢失敗] ${discErr && discErr.message ? discErr.message : String(discErr)}`
             );
             this._notifyMonitor();
           }
