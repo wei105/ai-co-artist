@@ -957,12 +957,33 @@ input {
   flex-direction: column;
   background: var(--bg-sidebar);
   border-left: 1px solid var(--border-subtle);
-  overflow: hidden;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.3) transparent;
   transition: width 0.24s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.24s ease;
+}
+
+.monitor-sidebar::-webkit-scrollbar {
+  width: 6px;
+}
+
+.monitor-sidebar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.monitor-sidebar::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+  border-radius: 999px;
+}
+
+.monitor-sidebar::-webkit-scrollbar-thumb:hover {
+  background: rgba(34, 211, 238, 0.48);
 }
 
 .monitor-sidebar.is-collapsed {
   width: 0;
+  overflow: hidden;
   border-left-color: transparent;
 }
 
@@ -973,7 +994,8 @@ input {
   padding: 12px 14px;
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
-  min-width: 325px;
+  width: 100%;
+  min-width: 300px;
 }
 
 .sidebar-title-group {
@@ -999,7 +1021,9 @@ input {
 .monitor-section {
   padding: 12px 14px;
   border-bottom: 1px solid var(--border-subtle);
-  min-width: 325px;
+  flex-shrink: 0;
+  width: 100%;
+  min-width: 300px;
 }
 
 .status-card-row {
@@ -1179,8 +1203,8 @@ input {
 
 /* Retry Log List */
 .log-section {
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 auto;
+  min-height: 195px;
   display: flex;
   flex-direction: column;
   border-bottom: none;
@@ -1210,13 +1234,12 @@ input {
 }
 
 .retry-log-list {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
+  flex: 1 0 auto;
+  min-height: 125px;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding-right: 3px;
+  padding-right: 2px;
 }
 
 .retry-log-list::-webkit-scrollbar {
@@ -1305,7 +1328,8 @@ input {
   padding: 11px 14px 13px;
   border-top: 1px solid var(--border-subtle);
   background: rgba(7, 10, 18, 0.72);
-  min-width: 325px;
+  width: 100%;
+  min-width: 300px;
   flex-shrink: 0;
 }
 
@@ -1355,11 +1379,13 @@ input {
 .settings-dialog {
   width: 100%;
   max-width: 480px;
+  max-height: calc(100vh - 32px);
   border-radius: 15px;
   background: #101624;
   border: 1px solid rgba(148, 163, 184, 0.26);
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.75);
-  overflow: hidden;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .dialog-header {
